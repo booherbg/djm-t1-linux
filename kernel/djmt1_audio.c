@@ -22,14 +22,20 @@
 // The userspace PipeWire driver in ../audio/ remains the proven path; this is
 // the upstream-track kernel tier.
 //
+// Stream health counters are in /proc/asound/DJMT1Audio/stats.
+//
 // Build (out-of-tree): make -C kernel   (needs the running kernel's build tree)
 
 #include <linux/init.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/timekeeping.h>
 #include <linux/usb.h>
 #include <linux/spinlock.h>
 #include <sound/core.h>
+#include <sound/info.h>
 #include <sound/initval.h>
 #include <sound/pcm.h>
 
@@ -48,6 +54,8 @@
 #define CHANNELS 6
 #define MAX_NPKT 64                             /* iso packets (1 ms each) per URB */
 #define MAX_NURB 16                             /* URBs in flight per direction */
+#define ZERO_ONSET_PKTS 50U                     /* all-zero capture ms that make a dropout */
+#define NR_ONSETS 8                             /* dropout onsets kept for the stats file */
 
 /*
  * Latency knobs. Each URB carries npkt 1-ms packets, and nurb of them are kept
@@ -63,7 +71,50 @@ static unsigned int nurb = 4;
 module_param(nurb, uint, 0444);
 MODULE_PARM_DESC(nurb, "URBs in flight per direction, 2-16 (default 4)");
 
+struct djmt1;
+
+/* The moment a capture dropout began, for the stats file. */
+struct djmt1_onset {
+	struct timespec64 when;          /* CLOCK_REALTIME */
+	unsigned int stream_ms;          /* since the capture stream started */
+	int frames_extra;                /* capture frames beyond 48 per packet so far */
+	unsigned int out_pkts;           /* playback packets sent since its start */
+	unsigned int out_errs;           /* playback packet errors since its start */
+};
+
+/*
+ * Stream health, for /proc/asound/<card>/stats. The stream's own completion
+ * handler and trigger write it, the proc file reads it unlocked, so a reading
+ * can mix neighbouring completions. Only the onset records are kept under
+ * chip->lock. "Session" fields restart at every TRIGGER_START.
+ */
+struct djmt1_stats {
+	unsigned int starts;             /* TRIGGER_STARTs */
+	unsigned int xruns;              /* stops the ALSA core made on an xrun */
+	unsigned int pkts;               /* packets completed without error */
+	unsigned int pkt_errs;           /* packets with an iso error status */
+	unsigned int urb_errs;           /* URBs completed with an error status */
+	unsigned int resubmit_errs;      /* usb_submit_urb() failures on completion */
+	int last_resubmit_err;
+	unsigned int queue_empty;        /* completions that found no other URB queued */
+	unsigned int zero_pkts;          /* packets whose audio was all zero */
+	unsigned int sess_pkts;          /* session: packets completed */
+	unsigned int sess_errs;          /* session: packet errors */
+	unsigned int min_in_flight;      /* session: fewest other URBs queued at a completion */
+	unsigned int max_gap_us;         /* session: longest time between completions */
+	/* capture only */
+	unsigned int short_pkts;         /* shorter than 864 bytes */
+	unsigned int long_pkts;          /* longer than 864 bytes */
+	unsigned int odd_pkts;           /* not a whole number of frames */
+	int frames_extra;                /* session: sum of (frames - 48) per packet */
+	unsigned int zero_run;           /* current run of all-zero packets */
+	unsigned int zero_run_max;
+	unsigned int zero_onsets;        /* runs that reached ZERO_ONSET_PKTS */
+	struct djmt1_onset onset[NR_ONSETS]; /* the latest onsets */
+};
+
 struct djmt1_stream {
+	struct djmt1 *chip;
 	struct snd_pcm_substream *substream;
 	struct urb *urb[MAX_NURB];
 	unsigned int nurb;       /* URBs allocated */
@@ -71,6 +122,11 @@ struct djmt1_stream {
 	unsigned int hwptr;      /* frame offset into the ALSA ring */
 	unsigned int period_pos; /* frames since last period elapse */
 	atomic_t running;
+	atomic_t in_flight;      /* URBs submitted and not yet completed */
+	ktime_t start;           /* last TRIGGER_START */
+	ktime_t last_cb;         /* last completion of this session, 0 before one */
+	int start_frame;         /* the HCD's start frame for the first URB */
+	struct djmt1_stats st;
 };
 
 struct djmt1 {
@@ -139,11 +195,122 @@ static bool djmt1_urb_unlinked(struct urb *urb)
 	}
 }
 
+/* Bookkeeping for both directions, first thing in every completion. */
+static void djmt1_note_completion(struct djmt1_stream *s, struct urb *urb)
+{
+	int left = atomic_dec_return(&s->in_flight);
+	ktime_t now;
+	s64 gap;
+
+	if (djmt1_urb_unlinked(urb) || !atomic_read(&s->running))
+		return;
+	if (urb->status)
+		s->st.urb_errs++;
+	if (left <= 0) {
+		/* Nothing else queued: the endpoint may idle before we resubmit. */
+		s->st.queue_empty++;
+		left = 0;
+	}
+	if ((unsigned int)left < s->st.min_in_flight)
+		s->st.min_in_flight = left;
+	now = ktime_get();
+	if (s->last_cb) {
+		gap = ktime_us_delta(now, s->last_cb);
+		if (gap > s->st.max_gap_us)
+			s->st.max_gap_us = min_t(s64, gap, UINT_MAX);
+	}
+	s->last_cb = now;
+}
+
+static void djmt1_note_pkt_err(struct djmt1_stream *s)
+{
+	s->st.pkt_errs++;
+	s->st.sess_errs++;
+}
+
+static void djmt1_resubmit(struct djmt1_stream *s, struct urb *urb)
+{
+	int err;
+
+	atomic_inc(&s->in_flight);
+	err = usb_submit_urb(urb, GFP_ATOMIC);
+	if (!err)
+		return;
+	atomic_dec(&s->in_flight);
+	s->st.resubmit_errs++;
+	s->st.last_resubmit_err = err;
+}
+
+/* A capture run of ZERO_ONSET_PKTS all-zero packets: record when, and say so. */
+static void djmt1_zero_onset(struct djmt1_stream *s)
+{
+	struct djmt1 *chip = s->chip;
+	struct djmt1_stats *st = &s->st;
+	struct djmt1_onset o;
+	unsigned long flags;
+
+	ktime_get_real_ts64(&o.when);
+	o.stream_ms = ktime_ms_delta(ktime_get(), s->start);
+	o.frames_extra = st->frames_extra;
+	o.out_pkts = READ_ONCE(chip->playback.st.sess_pkts);
+	o.out_errs = READ_ONCE(chip->playback.st.sess_errs);
+
+	spin_lock_irqsave(&chip->lock, flags);
+	st->onset[st->zero_onsets % NR_ONSETS] = o;
+	st->zero_onsets++;
+	spin_unlock_irqrestore(&chip->lock, flags);
+
+	dev_info_ratelimited(&chip->intf->dev,
+			     "capture all-zero for %u ms, %u ms after start (frames_extra %d, playback %u packets, %u errors)\n",
+			     ZERO_ONSET_PKTS, o.stream_ms, o.frames_extra,
+			     o.out_pkts, o.out_errs);
+}
+
+/*
+ * Per-packet capture health: the packet size (and with it the mixer's clock
+ * against the USB frame clock: frames_extra is how many frames it has sent
+ * beyond 48 per millisecond), and runs of all-zero audio. The mixer's analog
+ * inputs never read exactly zero on all six channels, so a long run of zero
+ * packets means the mixer stopped sending audio.
+ */
+static void djmt1_check_in_pkt(struct djmt1_stream *s, const u8 *pkt,
+			       unsigned int len)
+{
+	struct djmt1_stats *st = &s->st;
+
+	st->pkts++;
+	st->sess_pkts++;
+	if (len < FRAMES_PER_PKT * FRAME_BYTES)
+		st->short_pkts++;
+	else if (len > FRAMES_PER_PKT * FRAME_BYTES)
+		st->long_pkts++;
+	if (len % FRAME_BYTES)
+		st->odd_pkts++;
+	st->frames_extra += (int)(len / FRAME_BYTES) - FRAMES_PER_PKT;
+	if (len < FRAME_BYTES)
+		return;		/* no audio: neither ends nor extends a run */
+
+	if (memchr_inv(pkt, 0, len)) {
+		if (st->zero_run >= ZERO_ONSET_PKTS)
+			dev_info_ratelimited(&s->chip->intf->dev,
+					     "capture audio back after %u ms of zeros\n",
+					     st->zero_run);
+		st->zero_run = 0;
+		return;
+	}
+	st->zero_pkts++;
+	if (++st->zero_run > st->zero_run_max)
+		st->zero_run_max = st->zero_run;
+	if (st->zero_run == ZERO_ONSET_PKTS)
+		djmt1_zero_onset(s);
+}
+
 static void djmt1_in_complete(struct urb *urb)
 {
 	struct djmt1_stream *s = urb->context;
 	int i;
 
+	djmt1_note_completion(s, urb);
 	if (djmt1_urb_unlinked(urb))
 		return;
 	if (!atomic_read(&s->running) || urb->status)
@@ -152,7 +319,12 @@ static void djmt1_in_complete(struct urb *urb)
 		unsigned char *pkt = urb->transfer_buffer + urb->iso_frame_desc[i].offset;
 		unsigned int len = urb->iso_frame_desc[i].actual_length;
 
-		if (urb->iso_frame_desc[i].status || len < FRAME_BYTES)
+		if (urb->iso_frame_desc[i].status) {
+			djmt1_note_pkt_err(s);
+			continue;
+		}
+		djmt1_check_in_pkt(s, pkt, len);
+		if (len < FRAME_BYTES)
 			continue;
 		djmt1_transfer(s, pkt, len / FRAME_BYTES, true);
 	}
@@ -162,7 +334,7 @@ resubmit:
 			urb->iso_frame_desc[i].offset = i * PKT_IN_BYTES;
 			urb->iso_frame_desc[i].length = PKT_IN_BYTES;
 		}
-		usb_submit_urb(urb, GFP_ATOMIC);
+		djmt1_resubmit(s, urb);
 	}
 }
 
@@ -171,16 +343,25 @@ static void djmt1_out_complete(struct urb *urb)
 	struct djmt1_stream *s = urb->context;
 	int i;
 
+	djmt1_note_completion(s, urb);
 	if (djmt1_urb_unlinked(urb) || !atomic_read(&s->running))
 		return;
 	for (i = 0; i < urb->number_of_packets; i++) {
 		unsigned char *pkt = urb->transfer_buffer + i * PKT_OUT_BYTES;
 
+		if (urb->iso_frame_desc[i].status) {
+			djmt1_note_pkt_err(s);
+		} else {
+			s->st.pkts++;
+			s->st.sess_pkts++;
+		}
 		urb->iso_frame_desc[i].offset = i * PKT_OUT_BYTES;
 		urb->iso_frame_desc[i].length = PKT_OUT_BYTES;
 		djmt1_transfer(s, pkt, FRAMES_PER_PKT, false);
+		if (!memchr_inv(pkt, 0, PKT_OUT_BYTES))
+			s->st.zero_pkts++;
 	}
-	usb_submit_urb(urb, GFP_ATOMIC);
+	djmt1_resubmit(s, urb);
 }
 
 static int djmt1_alloc_urbs(struct djmt1 *chip, struct djmt1_stream *s,
@@ -288,6 +469,38 @@ static int djmt1_prepare(struct snd_pcm_substream *ss)
 	return 0;
 }
 
+static void djmt1_begin_session(struct djmt1_stream *s)
+{
+	struct djmt1_stats *st = &s->st;
+
+	st->starts++;
+	st->sess_pkts = 0;
+	st->sess_errs = 0;
+	st->min_in_flight = s->nurb - 1;
+	st->max_gap_us = 0;
+	st->frames_extra = 0;
+	st->zero_run = 0;
+	s->start = ktime_get();
+	s->last_cb = 0;
+}
+
+/*
+ * The ALSA core stops a stream on an xrun through this same trigger. Tell
+ * that apart from an application's stop by the test the core uses
+ * (snd_pcm_update_state() in pcm_lib.c).
+ */
+static bool djmt1_stop_is_xrun(struct snd_pcm_substream *ss)
+{
+	struct snd_pcm_runtime *rt = ss->runtime;
+	snd_pcm_uframes_t avail;
+
+	if (rt->state == SNDRV_PCM_STATE_DRAINING)
+		return false;
+	avail = (ss->stream == SNDRV_PCM_STREAM_PLAYBACK) ?
+		snd_pcm_playback_avail(rt) : snd_pcm_capture_avail(rt);
+	return avail >= rt->stop_threshold;
+}
+
 static int djmt1_trigger(struct snd_pcm_substream *ss, int cmd)
 {
 	struct djmt1_stream *s = djmt1_stream_of(ss);
@@ -296,17 +509,23 @@ static int djmt1_trigger(struct snd_pcm_substream *ss, int cmd)
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
+		djmt1_begin_session(s);
 		atomic_set(&s->running, 1);
 		for (u = 0; u < s->nurb; u++) {
+			atomic_inc(&s->in_flight);
 			ret = usb_submit_urb(s->urb[u], GFP_ATOMIC);
 			if (ret) {
+				atomic_dec(&s->in_flight);
 				atomic_set(&s->running, 0);
 				return ret;
 			}
 		}
+		s->start_frame = s->urb[0]->start_frame;
 		return 0;
 	case SNDRV_PCM_TRIGGER_STOP:
 		atomic_set(&s->running, 0);
+		if (djmt1_stop_is_xrun(ss))
+			s->st.xruns++;
 		return 0;
 	default:
 		return -EINVAL;
@@ -326,6 +545,71 @@ static const struct snd_pcm_ops djmt1_ops = {
 	.trigger = djmt1_trigger,
 	.pointer = djmt1_pointer,
 };
+
+static void djmt1_proc_stream(struct snd_info_buffer *buf, const char *dir,
+			      struct djmt1_stream *s, bool capture)
+{
+	struct djmt1_stats *st = &s->st;
+	struct djmt1_onset o[NR_ONSETS];
+	unsigned int i, n, first;
+	unsigned long flags;
+
+	snd_iprintf(buf, "%s.running %d\n", dir, atomic_read(&s->running));
+	snd_iprintf(buf, "%s.starts %u\n", dir, st->starts);
+	if (st->starts)
+		snd_iprintf(buf, "%s.ms_since_start %lld\n", dir,
+			    (long long)ktime_ms_delta(ktime_get(), s->start));
+	snd_iprintf(buf, "%s.start_frame %d\n", dir, s->start_frame);
+	snd_iprintf(buf, "%s.urbs_in_flight %d\n", dir,
+		    atomic_read(&s->in_flight));
+	snd_iprintf(buf, "%s.min_in_flight %u\n", dir, st->min_in_flight);
+	snd_iprintf(buf, "%s.max_gap_us %u\n", dir, st->max_gap_us);
+	snd_iprintf(buf, "%s.queue_empty %u\n", dir, st->queue_empty);
+	snd_iprintf(buf, "%s.packets %u\n", dir, st->pkts);
+	snd_iprintf(buf, "%s.session_packets %u\n", dir, st->sess_pkts);
+	snd_iprintf(buf, "%s.packet_errors %u\n", dir, st->pkt_errs);
+	snd_iprintf(buf, "%s.session_packet_errors %u\n", dir, st->sess_errs);
+	snd_iprintf(buf, "%s.urb_errors %u\n", dir, st->urb_errs);
+	snd_iprintf(buf, "%s.resubmit_errors %u\n", dir, st->resubmit_errs);
+	snd_iprintf(buf, "%s.last_resubmit_error %d\n", dir,
+		    st->last_resubmit_err);
+	snd_iprintf(buf, "%s.xruns %u\n", dir, st->xruns);
+	snd_iprintf(buf, "%s.zero_packets %u\n", dir, st->zero_pkts);
+	if (!capture)
+		return;
+
+	snd_iprintf(buf, "%s.short_packets %u\n", dir, st->short_pkts);
+	snd_iprintf(buf, "%s.long_packets %u\n", dir, st->long_pkts);
+	snd_iprintf(buf, "%s.odd_packets %u\n", dir, st->odd_pkts);
+	snd_iprintf(buf, "%s.frames_extra %d\n", dir, st->frames_extra);
+	snd_iprintf(buf, "%s.zero_run %u\n", dir, st->zero_run);
+	snd_iprintf(buf, "%s.zero_run_max %u\n", dir, st->zero_run_max);
+	snd_iprintf(buf, "%s.zero_onsets %u\n", dir, st->zero_onsets);
+
+	spin_lock_irqsave(&s->chip->lock, flags);
+	n = min_t(unsigned int, st->zero_onsets, NR_ONSETS);
+	first = st->zero_onsets - n;
+	for (i = 0; i < n; i++)
+		o[i] = st->onset[(first + i) % NR_ONSETS];
+	spin_unlock_irqrestore(&s->chip->lock, flags);
+	for (i = 0; i < n; i++)
+		snd_iprintf(buf,
+			    "%s.zero_onset %lld.%06ld stream_ms %u frames_extra %d out_packets %u out_errors %u\n",
+			    dir, (long long)o[i].when.tv_sec,
+			    o[i].when.tv_nsec / 1000, o[i].stream_ms,
+			    o[i].frames_extra, o[i].out_pkts, o[i].out_errs);
+}
+
+static void djmt1_proc_read(struct snd_info_entry *entry,
+			    struct snd_info_buffer *buf)
+{
+	struct djmt1 *chip = entry->private_data;
+
+	snd_iprintf(buf, "npkt %u\nnurb %u\n",
+		    chip->playback.npkt, chip->playback.nurb);
+	djmt1_proc_stream(buf, "capture", &chip->capture, true);
+	djmt1_proc_stream(buf, "playback", &chip->playback, false);
+}
 
 static int djmt1_probe(struct usb_interface *intf,
 		       const struct usb_device_id *id)
@@ -371,6 +655,8 @@ static int djmt1_probe(struct usb_interface *intf,
 
 	chip->capture.substream = chip->pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
 	chip->playback.substream = chip->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
+	chip->capture.chip = chip;
+	chip->playback.chip = chip;
 	chip->capture.npkt = clamp_val(npkt, 1, MAX_NPKT);
 	chip->capture.nurb = clamp_val(nurb, 2, MAX_NURB);
 	chip->playback.npkt = chip->capture.npkt;
@@ -385,6 +671,9 @@ static int djmt1_probe(struct usb_interface *intf,
 	err = djmt1_alloc_urbs(chip, &chip->playback, EP_OUT, djmt1_out_complete);
 	if (err < 0)
 		goto fail_urbs;
+
+	/* Not fatal: the card works without its stats file. */
+	snd_card_ro_proc_new(card, "stats", chip, djmt1_proc_read);
 
 	err = snd_card_register(card);
 	if (err < 0)

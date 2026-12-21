@@ -105,6 +105,30 @@ for every boot, put `options djmt1_audio npkt=2 nurb=4` in
 `/etc/modprobe.d/djmt1_audio.conf`. The values in effect are in
 `/sys/module/djmt1_audio/parameters/` and in the module's probe line in `dmesg`.
 
+## Stream health
+
+`cat /proc/asound/DJMT1Audio/stats` prints one `name value` line per counter,
+per direction (`capture.` and `playback.`). Counts run from module load;
+`session_*`, `min_in_flight`, `max_gap_us` and `frames_extra` restart with each
+stream start.
+
+| Counter | Meaning |
+|---|---|
+| `starts`, `ms_since_start`, `start_frame` | stream starts; time since the last; the HCD's (micro)frame number for its first URB. Compare the two directions' `start_frame` to see how they were lined up. |
+| `packets`, `packet_errors`, `urb_errors` | iso packets completed, packets with an error status (`-EXDEV` is a missed slot), URBs with an error status |
+| `resubmit_errors`, `last_resubmit_error` | URBs the completion handler failed to queue again |
+| `urbs_in_flight`, `min_in_flight`, `queue_empty`, `max_gap_us` | URBs queued now; the fewest still queued when one completed; completions that found nothing else queued (the endpoint may have idled); the longest time between two completions |
+| `xruns` | stops the ALSA core made on an xrun |
+| `zero_packets` | packets whose audio was all zero (playback: as queued) |
+| `short_packets`, `long_packets`, `odd_packets` | capture packets under or over 864 bytes, or not whole frames |
+| `frames_extra` | capture frames received beyond 48 per packet this session: the mixer's clock against the USB frame clock |
+| `zero_run`, `zero_run_max`, `zero_onsets`, `zero_onset` | all-zero capture runs. A run of 50 packets (50 ms) is an onset; each `zero_onset` line has its wall-clock time, how long after the stream start, `frames_extra` then, and the playback packets and errors of that session |
+
+The mixer's inputs never read exactly zero on all six channels, so an onset
+means it stopped sending audio. The driver also logs each onset and its end to
+the kernel log (`capture all-zero for 50 ms, ... after start`, `capture audio
+back after ... ms of zeros`).
+
 ## With the MIDI bridge
 
 The mixer sends no MIDI until it is armed and its HID pipe is polled, and this
