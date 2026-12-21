@@ -50,8 +50,9 @@
 #define ALT 1
 #define EP_OUT 0x01
 #define EP_IN  0x82
-#define PKT_OUT_BYTES 864                       /* always 48 frames */
+#define PKT_OUT_BYTES 864                       /* 48 frames (47 to 49 with implicit_fb) */
 #define PKT_IN_BYTES 1024                       /* wMaxPacketSize: IN packets vary, >864 seen */
+#define PKT_STRIDE 1024                         /* buffer bytes per packet, both directions */
 #define FRAME_BYTES 18                          /* 6 ch * 3 bytes */
 #define FRAMES_PER_PKT (PKT_OUT_BYTES / FRAME_BYTES) /* 48 */
 #define RATE 48000
@@ -62,6 +63,9 @@
 #define NR_ONSETS 8                             /* dropout onsets kept for the stats file */
 #define RESTART_TRIES 3                         /* restarts in a row with no audio between */
 #define MAX_RESTART_GAP_MS 5000U
+#define FB_CREDIT_MAX 96                        /* implicit_fb: frames owed either way, at most */
+#define DJMT1_SET_CUR 0x01                      /* UAC1 SET_CUR */
+#define DJMT1_SAMPLING_FREQ_CONTROL 0x0100      /* UAC1 endpoint control, in wValue */
 
 /*
  * Latency knobs. Each URB carries npkt 1-ms packets, and nurb of them are kept
@@ -93,6 +97,23 @@ static unsigned int restart_gap_ms = 1500;
 module_param(restart_gap_ms, uint, 0644);
 MODULE_PARM_DESC(restart_gap_ms,
 		 "Idle time between stopping and restarting the streams, ms (max 5000, default 1500)");
+
+/*
+ * Experiments, off by default. implicit_fb: size each playback packet by the
+ * capture packets, as snd-usb-audio does for Pioneer's DJM mixers, so that
+ * playback runs at the mixer's clock instead of at exactly 48 frames per USB
+ * frame. Read at each playback start. set_rate: send the 48 kHz SET_CUR that
+ * snd-usb-audio and Windows send, at each prepare with both directions idle.
+ */
+static bool implicit_fb;
+module_param(implicit_fb, bool, 0644);
+MODULE_PARM_DESC(implicit_fb,
+		 "Size playback packets by the capture packets (experimental, default off)");
+
+static bool set_rate;
+module_param(set_rate, bool, 0644);
+MODULE_PARM_DESC(set_rate,
+		 "Send SET_CUR 48 kHz to the capture endpoint at prepare (experimental, default off)");
 
 struct djmt1;
 
@@ -150,6 +171,7 @@ struct djmt1_stream {
 	ktime_t start;           /* last TRIGGER_START */
 	ktime_t last_cb;         /* last completion of this session, 0 before one */
 	int start_frame;         /* the HCD's start frame for the first URB */
+	bool ifb;                /* playback: implicit_fb, latched at start */
 	struct djmt1_stats st;
 };
 
@@ -167,6 +189,7 @@ struct djmt1 {
 	bool restart_pending;        /* restart_work queued and not yet done */
 	unsigned int restart_streak; /* restarts since capture last had audio */
 	unsigned int restarts;       /* restarts done */
+	atomic_t fb_credit;          /* implicit_fb: frames playback owes the mixer */
 };
 
 static const struct snd_pcm_hardware djmt1_hw = {
@@ -334,6 +357,40 @@ static void djmt1_maybe_restart(struct djmt1_stream *s)
 }
 
 /*
+ * implicit_fb: a capture packet of 48 + d frames makes playback owe d frames,
+ * paid one per packet (49 or 47 frames instead of 48), so that over time the
+ * mixer gets as many frames as it sends. Only while playback runs with it on.
+ * Empty capture packets (none seen in steady streaming) are left out, so a
+ * slow start cannot leave playback owing the mixer a run of short packets.
+ */
+static void djmt1_fb_give(struct djmt1 *chip, unsigned int frames)
+{
+	int d = (int)frames - FRAMES_PER_PKT;
+	int c;
+
+	if (!d || !READ_ONCE(chip->playback.ifb) ||
+	    !atomic_read(&chip->playback.running))
+		return;
+	c = atomic_add_return(d, &chip->fb_credit);
+	if (c > FB_CREDIT_MAX || c < -FB_CREDIT_MAX)
+		atomic_set(&chip->fb_credit,
+			   clamp(c, -FB_CREDIT_MAX, FB_CREDIT_MAX));
+}
+
+static int djmt1_fb_take(struct djmt1 *chip)
+{
+	int c = atomic_read(&chip->fb_credit);
+	int adj;
+
+	do {
+		adj = clamp(c, -1, 1);
+		if (!adj)
+			return 0;
+	} while (!atomic_try_cmpxchg(&chip->fb_credit, &c, c - adj));
+	return adj;
+}
+
+/*
  * Per-packet capture health: the packet size (and with it the mixer's clock
  * against the USB frame clock: frames_extra is how many frames it has sent
  * beyond 48 per millisecond), and runs of all-zero audio. The mixer's analog
@@ -395,12 +452,13 @@ static void djmt1_in_complete(struct urb *urb)
 		djmt1_check_in_pkt(s, pkt, len);
 		if (len < FRAME_BYTES)
 			continue;
+		djmt1_fb_give(s->chip, len / FRAME_BYTES);
 		djmt1_transfer(s, pkt, len / FRAME_BYTES, true);
 	}
 resubmit:
 	if (atomic_read(&s->running)) {
 		for (i = 0; i < urb->number_of_packets; i++) {
-			urb->iso_frame_desc[i].offset = i * PKT_IN_BYTES;
+			urb->iso_frame_desc[i].offset = i * PKT_STRIDE;
 			urb->iso_frame_desc[i].length = PKT_IN_BYTES;
 		}
 		djmt1_resubmit(s, urb);
@@ -416,7 +474,9 @@ static void djmt1_out_complete(struct urb *urb)
 	if (djmt1_urb_unlinked(urb) || !atomic_read(&s->running))
 		return;
 	for (i = 0; i < urb->number_of_packets; i++) {
-		unsigned char *pkt = urb->transfer_buffer + i * PKT_OUT_BYTES;
+		unsigned char *pkt = urb->transfer_buffer + i * PKT_STRIDE;
+		int adj = s->ifb ? djmt1_fb_take(s->chip) : 0;
+		unsigned int n = FRAMES_PER_PKT + adj;
 
 		if (urb->iso_frame_desc[i].status) {
 			djmt1_note_pkt_err(s);
@@ -424,10 +484,11 @@ static void djmt1_out_complete(struct urb *urb)
 			s->st.pkts++;
 			s->st.sess_pkts++;
 		}
-		urb->iso_frame_desc[i].offset = i * PKT_OUT_BYTES;
-		urb->iso_frame_desc[i].length = PKT_OUT_BYTES;
-		djmt1_transfer(s, pkt, FRAMES_PER_PKT, false);
-		if (!memchr_inv(pkt, 0, PKT_OUT_BYTES))
+		s->st.frames_extra += adj;
+		urb->iso_frame_desc[i].offset = i * PKT_STRIDE;
+		urb->iso_frame_desc[i].length = n * FRAME_BYTES;
+		djmt1_transfer(s, pkt, n, false);
+		if (!memchr_inv(pkt, 0, n * FRAME_BYTES))
 			s->st.zero_pkts++;
 	}
 	/* An xrun inside djmt1_transfer() may have stopped the stream. */
@@ -441,6 +502,10 @@ static int djmt1_alloc_urbs(struct djmt1 *chip, struct djmt1_stream *s,
 	unsigned int pkt = (ep & USB_DIR_IN) ? PKT_IN_BYTES : PKT_OUT_BYTES;
 	unsigned int u, p;
 
+	/*
+	 * Each packet gets PKT_STRIDE bytes of buffer, so that a playback packet
+	 * can grow past 48 frames (implicit_fb) up to wMaxPacketSize.
+	 */
 	for (u = 0; u < s->nurb; u++) {
 		struct urb *urb = usb_alloc_urb(s->npkt, GFP_KERNEL);
 
@@ -454,14 +519,14 @@ static int djmt1_alloc_urbs(struct djmt1 *chip, struct djmt1_stream *s,
 		urb->interval = s->interval;
 		urb->transfer_flags = URB_ISO_ASAP;
 		urb->number_of_packets = s->npkt;
-		urb->transfer_buffer_length = pkt * s->npkt;
+		urb->transfer_buffer_length = PKT_STRIDE * s->npkt;
 		urb->context = s;
 		urb->complete = complete;
-		urb->transfer_buffer = kzalloc(pkt * s->npkt, GFP_KERNEL);
+		urb->transfer_buffer = kzalloc(PKT_STRIDE * s->npkt, GFP_KERNEL);
 		if (!urb->transfer_buffer)
 			return -ENOMEM;
 		for (p = 0; p < s->npkt; p++) {
-			urb->iso_frame_desc[p].offset = p * pkt;
+			urb->iso_frame_desc[p].offset = p * PKT_STRIDE;
 			urb->iso_frame_desc[p].length = pkt;
 		}
 	}
@@ -500,24 +565,32 @@ static void djmt1_kill_urbs(struct djmt1_stream *s)
 	djmt1_kill_queued(s);
 }
 
+/* Idle URB back to its first-submission state: nominal sizes, silent playback. */
+static void djmt1_reset_urb(struct djmt1_stream *s, struct urb *urb)
+{
+	bool capture = s == &s->chip->capture;
+	unsigned int p;
+
+	if (!capture)
+		memset(urb->transfer_buffer, 0, PKT_STRIDE * s->npkt);
+	for (p = 0; p < s->npkt; p++) {
+		urb->iso_frame_desc[p].offset = p * PKT_STRIDE;
+		urb->iso_frame_desc[p].length = capture ? PKT_IN_BYTES : PKT_OUT_BYTES;
+	}
+}
+
 /* Queue a running stream's URBs again, after the restart work killed them. */
 static void djmt1_requeue(struct djmt1_stream *s)
 {
 	bool capture = s == &s->chip->capture;
-	unsigned int pkt = capture ? PKT_IN_BYTES : PKT_OUT_BYTES;
-	unsigned int u, p;
+	unsigned int u;
 	int err;
 
 	s->last_cb = 0;
 	for (u = 0; u < s->nurb; u++) {
 		struct urb *urb = s->urb[u];
 
-		if (!capture)
-			memset(urb->transfer_buffer, 0, pkt * s->npkt);
-		for (p = 0; p < s->npkt; p++) {
-			urb->iso_frame_desc[p].offset = p * pkt;
-			urb->iso_frame_desc[p].length = pkt;
-		}
+		djmt1_reset_urb(s, urb);
 		atomic_inc(&s->in_flight);
 		err = usb_submit_urb(urb, GFP_KERNEL);
 		if (err) {
@@ -557,6 +630,7 @@ static void djmt1_restart_work(struct work_struct *work)
 	djmt1_kill_queued(play);
 	djmt1_kill_queued(cap);
 	cap->st.zero_run = 0;	/* no completion runs until the requeue */
+	atomic_set(&chip->fb_credit, 0);
 	msleep(gap);
 	if (atomic_read(&play->running))
 		djmt1_requeue(play);
@@ -608,6 +682,20 @@ static int djmt1_hw_free(struct snd_pcm_substream *ss)
 	return 0;
 }
 
+/* The sample-rate request snd-usb-audio sends Pioneer's DJM mixers. */
+static void djmt1_send_rate(struct djmt1 *chip)
+{
+	static const u8 rate[3] = { RATE & 0xff, (RATE >> 8) & 0xff, RATE >> 16 };
+	int err;
+
+	err = usb_control_msg_send(chip->udev, 0, DJMT1_SET_CUR,
+				   USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_ENDPOINT,
+				   DJMT1_SAMPLING_FREQ_CONTROL, EP_IN, rate,
+				   sizeof(rate), 1000, GFP_KERNEL);
+	if (err)
+		dev_warn(&chip->intf->dev, "SET_CUR 48 kHz failed (%d)\n", err);
+}
+
 static int djmt1_prepare(struct snd_pcm_substream *ss)
 {
 	struct djmt1 *chip = snd_pcm_substream_chip(ss);
@@ -627,10 +715,11 @@ static int djmt1_prepare(struct snd_pcm_substream *ss)
 	djmt1_kill_urbs(s);
 	s->hwptr = 0;
 	s->period_pos = 0;
-	if (ss->stream == SNDRV_PCM_STREAM_PLAYBACK)
-		for (u = 0; u < s->nurb; u++)
-			memset(s->urb[u]->transfer_buffer, 0,
-			       PKT_OUT_BYTES * s->npkt);
+	for (u = 0; u < s->nurb; u++)
+		djmt1_reset_urb(s, s->urb[u]);
+	if (READ_ONCE(set_rate) && !atomic_read(&chip->capture.in_flight) &&
+	    !atomic_read(&chip->playback.in_flight))
+		djmt1_send_rate(chip);
 	mutex_unlock(&chip->mutex);
 	return 0;
 }
@@ -648,8 +737,12 @@ static void djmt1_begin_session(struct djmt1_stream *s)
 	st->zero_run = 0;
 	s->start = ktime_get();
 	s->last_cb = 0;
-	if (s == &s->chip->capture)
+	if (s == &s->chip->capture) {
 		WRITE_ONCE(s->chip->restart_streak, 0);
+	} else {
+		atomic_set(&s->chip->fb_credit, 0);
+		WRITE_ONCE(s->ifb, READ_ONCE(implicit_fb));
+	}
 }
 
 /*
@@ -754,13 +847,17 @@ static void djmt1_proc_stream(struct snd_info_buffer *buf, const char *dir,
 		    st->last_resubmit_err);
 	snd_iprintf(buf, "%s.xruns %u\n", dir, st->xruns);
 	snd_iprintf(buf, "%s.zero_packets %u\n", dir, st->zero_pkts);
-	if (!capture)
+	snd_iprintf(buf, "%s.frames_extra %d\n", dir, st->frames_extra);
+	if (!capture) {
+		snd_iprintf(buf, "%s.implicit_fb %d\n", dir, READ_ONCE(s->ifb));
+		snd_iprintf(buf, "%s.fb_credit %d\n", dir,
+			    atomic_read(&s->chip->fb_credit));
 		return;
+	}
 
 	snd_iprintf(buf, "%s.short_packets %u\n", dir, st->short_pkts);
 	snd_iprintf(buf, "%s.long_packets %u\n", dir, st->long_pkts);
 	snd_iprintf(buf, "%s.odd_packets %u\n", dir, st->odd_pkts);
-	snd_iprintf(buf, "%s.frames_extra %d\n", dir, st->frames_extra);
 	snd_iprintf(buf, "%s.zero_run %u\n", dir, st->zero_run);
 	snd_iprintf(buf, "%s.zero_run_max %u\n", dir, st->zero_run_max);
 	snd_iprintf(buf, "%s.zero_onsets %u\n", dir, st->zero_onsets);
@@ -790,6 +887,8 @@ static void djmt1_proc_read(struct snd_info_entry *entry,
 		    READ_ONCE(zero_restart_ms), READ_ONCE(restart_gap_ms));
 	snd_iprintf(buf, "restarts %u\nrestart_streak %u\n",
 		    chip->restarts, chip->restart_streak);
+	snd_iprintf(buf, "implicit_fb %d\nset_rate %d\n",
+		    READ_ONCE(implicit_fb), READ_ONCE(set_rate));
 	djmt1_proc_stream(buf, "capture", &chip->capture, true);
 	djmt1_proc_stream(buf, "playback", &chip->playback, false);
 }

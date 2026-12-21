@@ -125,7 +125,7 @@ stream start.
 | `xruns` | stops the ALSA core made on an xrun |
 | `zero_packets` | packets whose audio was all zero (playback: as queued) |
 | `short_packets`, `long_packets`, `odd_packets` | capture packets under or over 864 bytes, or not whole frames |
-| `frames_extra` | capture frames received beyond 48 per packet this session: the mixer's clock against the USB frame clock |
+| `frames_extra` | frames beyond 48 per packet this session: for capture, the mixer's clock against the USB frame clock; for playback, what `implicit_fb` added |
 | `zero_run`, `zero_run_max`, `zero_onsets`, `zero_onset` | all-zero capture runs. A run of 50 packets (50 ms) is an onset; each `zero_onset` line has its wall-clock time, how long after the stream start, `frames_extra` then, and the playback packets and errors of that session |
 
 The mixer's inputs never read exactly zero on all six channels, so an onset
@@ -156,6 +156,22 @@ move on. What to expect:
   again a minute later. After three restarts in a row with no audio between
   them, it stops trying until audio comes back or the stream is started anew.
 - A prepare, hw_free or unplug that comes during the gap waits for it.
+
+## Experiments: playback clocking and the rate request
+
+Two switches, off by default, to test causes of the all-zero capture. Both
+can be set at run time in `/sys/module/djmt1_audio/parameters/` and take
+effect at the next stream start (Mixxx restart).
+
+- `implicit_fb=1`: size each playback packet by the capture packets, as
+  snd-usb-audio does for Pioneer's other DJM mixers. The mixer clocks itself
+  and now and then sends 49 frames in a millisecond; without this, playback
+  always sends 48, so the mixer's playback buffer drifts by those frames.
+  With it on, `playback.frames_extra` follows `capture.frames_extra` (the
+  difference is `playback.fb_credit`, at most a few frames).
+- `set_rate=1`: at each prepare with both directions idle, send the 48 kHz
+  sample-rate request (UAC1 SET_CUR to EP 0x82) that snd-usb-audio and the
+  Windows driver send. `djm_midi` without `--no-audio` sends the same one.
 
 ## With the MIDI bridge
 
