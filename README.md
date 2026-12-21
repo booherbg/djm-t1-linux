@@ -70,6 +70,7 @@ Note: `djm_arm` plus `amidi` alone will **not** show MIDI. Arming without the HI
 | `arm/djm_arm.c` | standalone reproduction of just the vendor "arm" command |
 | `audio/` | **the soundcard driver** (`djmt1-pipewire`): libusb iso streaming core + PipeWire device (6-in/6-out), plus capture/monitor tools and its user service |
 | `kernel/` | in-kernel ALSA driver for the soundcard (hardware-validated at the ALSA level; not yet run under Mixxx) |
+| `bpm/` | `djmt1-bpm`: the tempo of an ordinary record playing on a deck, from the kernel driver's monitor PCM (tested on files and synthetic audio; not yet on the mixer) |
 | `mixxx/` | Mixxx controller mapping (`.midi.xml` + script) |
 | `udev/99-djm-t1.rules` | non-root device access |
 | `systemd/djm-t1-arm.service` | legacy arm-only oneshot (superseded by the `midi/` bridge service) |
