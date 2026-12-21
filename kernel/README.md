@@ -133,6 +133,30 @@ means it stopped sending audio. The driver also logs each onset and its end to
 the kernel log (`capture all-zero for 50 ms, ... after start`, `capture audio
 back after ... ms of zeros`).
 
+## Recovering from an all-zero capture
+
+Off by default. With `zero_restart_ms` set (1000 is a reasonable start), once
+the capture has been all zero that long the driver stops both directions'
+URBs, leaves the endpoints idle for `restart_gap_ms` (default 1500, at most
+5000), and starts them again: what closing and reopening the PCM does, which
+has cleared every such dropout so far. Both can be changed while the module is
+loaded, through `/sys/module/djmt1_audio/parameters/` (as root, `echo 1000 >
+.../zero_restart_ms`). The stats file shows `restarts`; the kernel log says
+`restarting both streams` each time.
+
+The application sees no xrun: both pointers stand still for the gap, then
+move on. What to expect:
+
+- `zero_restart_ms` + `restart_gap_ms` of silence in and out (2.5 s at the
+  values above) per dropout, instead of silence until the stream restarts.
+- It cannot tell a dropout from real digital silence on all six inputs. The
+  mixer's analog inputs never give that, but the restart would cut playback
+  if they ever did.
+- If the cause is in how a stream starts, a restarted stream may go silent
+  again a minute later. After three restarts in a row with no audio between
+  them, it stops trying until audio comes back or the stream is started anew.
+- A prepare, hw_free or unplug that comes during the gap waits for it.
+
 ## With the MIDI bridge
 
 The mixer sends no MIDI until it is armed and its HID pipe is polled, and this

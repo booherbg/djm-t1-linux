@@ -27,6 +27,7 @@
 // Build (out-of-tree): make -C kernel   (needs the running kernel's build tree)
 
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -36,6 +37,7 @@
 #include <linux/timekeeping.h>
 #include <linux/usb.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <sound/core.h>
 #include <sound/info.h>
 #include <sound/initval.h>
@@ -58,6 +60,8 @@
 #define MAX_NURB 16                             /* URBs in flight per direction */
 #define ZERO_ONSET_PKTS 50U                     /* all-zero capture ms that make a dropout */
 #define NR_ONSETS 8                             /* dropout onsets kept for the stats file */
+#define RESTART_TRIES 3                         /* restarts in a row with no audio between */
+#define MAX_RESTART_GAP_MS 5000U
 
 /*
  * Latency knobs. Each URB carries npkt 1-ms packets, and nurb of them are kept
@@ -72,6 +76,23 @@ MODULE_PARM_DESC(npkt, "Iso packets (1 ms each) per URB, 1-64 (default 8)");
 static unsigned int nurb = 4;
 module_param(nurb, uint, 0444);
 MODULE_PARM_DESC(nurb, "URBs in flight per direction, 2-16 (default 4)");
+
+/*
+ * Recovery from the mixer sending all-zero capture: after zero_restart_ms of
+ * it, kill both directions' URBs, leave the endpoints idle restart_gap_ms,
+ * and queue them again. ALSA sees no xrun: both pointers stand still for the
+ * gap. Off by default. Gives up after RESTART_TRIES restarts in a row that
+ * bring no audio back, until audio returns or the stream is started again.
+ */
+static unsigned int zero_restart_ms;
+module_param(zero_restart_ms, uint, 0644);
+MODULE_PARM_DESC(zero_restart_ms,
+		 "Restart both streams after this many ms of all-zero capture (0 = off, default)");
+
+static unsigned int restart_gap_ms = 1500;
+module_param(restart_gap_ms, uint, 0644);
+MODULE_PARM_DESC(restart_gap_ms,
+		 "Idle time between stopping and restarting the streams, ms (max 5000, default 1500)");
 
 struct djmt1;
 
@@ -142,6 +163,10 @@ struct djmt1 {
 	spinlock_t lock;
 	struct mutex mutex;          /* URB kill/free against unplug */
 	bool shutdown;               /* unplugged: the URBs are gone */
+	struct work_struct restart_work;
+	bool restart_pending;        /* restart_work queued and not yet done */
+	unsigned int restart_streak; /* restarts since capture last had audio */
+	unsigned int restarts;       /* restarts done */
 };
 
 static const struct snd_pcm_hardware djmt1_hw = {
@@ -290,6 +315,24 @@ static void djmt1_zero_onset(struct djmt1_stream *s)
 			     o.out_pkts, o.out_errs);
 }
 
+/* Queue the restart work once a zero run is long enough, if enabled. */
+static void djmt1_maybe_restart(struct djmt1_stream *s)
+{
+	struct djmt1 *chip = s->chip;
+	unsigned int ms = READ_ONCE(zero_restart_ms);
+
+	if (!ms)
+		return;
+	ms = max(ms, ZERO_ONSET_PKTS);	/* so each restart has its onset record */
+	if (s->st.zero_run < ms || READ_ONCE(chip->restart_pending) ||
+	    READ_ONCE(chip->restart_streak) >= RESTART_TRIES ||
+	    READ_ONCE(chip->shutdown))
+		return;
+	WRITE_ONCE(chip->restart_pending, true);
+	/* The work sleeps restart_gap_ms: keep it off the system_wq. */
+	queue_work(system_long_wq, &chip->restart_work);
+}
+
 /*
  * Per-packet capture health: the packet size (and with it the mixer's clock
  * against the USB frame clock: frames_extra is how many frames it has sent
@@ -320,6 +363,7 @@ static void djmt1_check_in_pkt(struct djmt1_stream *s, const u8 *pkt,
 					     "capture audio back after %u ms of zeros\n",
 					     st->zero_run);
 		st->zero_run = 0;
+		WRITE_ONCE(s->chip->restart_streak, 0);
 		return;
 	}
 	st->zero_pkts++;
@@ -327,6 +371,7 @@ static void djmt1_check_in_pkt(struct djmt1_stream *s, const u8 *pkt,
 		st->zero_run_max = st->zero_run;
 	if (st->zero_run == ZERO_ONSET_PKTS)
 		djmt1_zero_onset(s);
+	djmt1_maybe_restart(s);
 }
 
 static void djmt1_in_complete(struct urb *urb)
@@ -437,17 +482,89 @@ static void djmt1_free_urbs(struct djmt1_stream *s)
 	}
 }
 
+static void djmt1_kill_queued(struct djmt1_stream *s)
+{
+	unsigned int u;
+
+	for (u = 0; u < s->nurb; u++)
+		usb_kill_urb(s->urb[u]);
+}
+
 /*
  * TRIGGER_STOP runs in atomic context and cannot wait for URBs, so it only
  * clears the running flag; the URBs are reaped here, from prepare and hw_free.
  */
 static void djmt1_kill_urbs(struct djmt1_stream *s)
 {
-	unsigned int u;
-
 	atomic_set(&s->running, 0);
-	for (u = 0; u < s->nurb; u++)
-		usb_kill_urb(s->urb[u]);
+	djmt1_kill_queued(s);
+}
+
+/* Queue a running stream's URBs again, after the restart work killed them. */
+static void djmt1_requeue(struct djmt1_stream *s)
+{
+	bool capture = s == &s->chip->capture;
+	unsigned int pkt = capture ? PKT_IN_BYTES : PKT_OUT_BYTES;
+	unsigned int u, p;
+	int err;
+
+	s->last_cb = 0;
+	for (u = 0; u < s->nurb; u++) {
+		struct urb *urb = s->urb[u];
+
+		if (!capture)
+			memset(urb->transfer_buffer, 0, pkt * s->npkt);
+		for (p = 0; p < s->npkt; p++) {
+			urb->iso_frame_desc[p].offset = p * pkt;
+			urb->iso_frame_desc[p].length = pkt;
+		}
+		atomic_inc(&s->in_flight);
+		err = usb_submit_urb(urb, GFP_KERNEL);
+		if (err) {
+			atomic_dec(&s->in_flight);
+			dev_err(&s->chip->intf->dev,
+				"restart: %s URB submit failed (%d)\n",
+				capture ? "capture" : "playback", err);
+			snd_pcm_stop_xrun(s->substream);
+			return;
+		}
+	}
+	s->start_frame = s->urb[0]->start_frame;
+}
+
+/*
+ * Stop both directions together, as closing and reopening the PCM does
+ * (which is what has cleared an all-zero capture so far), and start them
+ * again after restart_gap_ms. The PCMs stay RUNNING throughout, so the
+ * application sees a stall, not an xrun. Holding the mutex keeps prepare,
+ * hw_free and unplug out until the URBs are back in a known state: they wait
+ * out the gap. A stream the application stops meanwhile stays stopped.
+ */
+static void djmt1_restart_work(struct work_struct *work)
+{
+	struct djmt1 *chip = container_of(work, struct djmt1, restart_work);
+	struct djmt1_stream *cap = &chip->capture, *play = &chip->playback;
+	unsigned int gap = min(READ_ONCE(restart_gap_ms), MAX_RESTART_GAP_MS);
+
+	mutex_lock(&chip->mutex);
+	if (chip->shutdown || !atomic_read(&cap->running))
+		goto out;
+	chip->restarts++;
+	WRITE_ONCE(chip->restart_streak, chip->restart_streak + 1);
+	dev_warn(&chip->intf->dev,
+		 "capture all-zero for %u ms: restarting both streams after %u ms idle (restart %u, %u in a row)\n",
+		 cap->st.zero_run, gap, chip->restarts, chip->restart_streak);
+	djmt1_kill_queued(play);
+	djmt1_kill_queued(cap);
+	cap->st.zero_run = 0;	/* no completion runs until the requeue */
+	msleep(gap);
+	if (atomic_read(&play->running))
+		djmt1_requeue(play);
+	if (atomic_read(&cap->running))
+		djmt1_requeue(cap);
+out:
+	WRITE_ONCE(chip->restart_pending, false);
+	mutex_unlock(&chip->mutex);
 }
 
 static struct djmt1_stream *djmt1_stream_of(struct snd_pcm_substream *ss)
@@ -531,6 +648,8 @@ static void djmt1_begin_session(struct djmt1_stream *s)
 	st->zero_run = 0;
 	s->start = ktime_get();
 	s->last_cb = 0;
+	if (s == &s->chip->capture)
+		WRITE_ONCE(s->chip->restart_streak, 0);
 }
 
 /*
@@ -667,6 +786,10 @@ static void djmt1_proc_read(struct snd_info_entry *entry,
 
 	snd_iprintf(buf, "npkt %u\nnurb %u\n",
 		    chip->playback.npkt, chip->playback.nurb);
+	snd_iprintf(buf, "zero_restart_ms %u\nrestart_gap_ms %u\n",
+		    READ_ONCE(zero_restart_ms), READ_ONCE(restart_gap_ms));
+	snd_iprintf(buf, "restarts %u\nrestart_streak %u\n",
+		    chip->restarts, chip->restart_streak);
 	djmt1_proc_stream(buf, "capture", &chip->capture, true);
 	djmt1_proc_stream(buf, "playback", &chip->playback, false);
 }
@@ -741,6 +864,7 @@ static int djmt1_probe(struct usb_interface *intf,
 	chip->card = card;
 	spin_lock_init(&chip->lock);
 	mutex_init(&chip->mutex);
+	INIT_WORK(&chip->restart_work, djmt1_restart_work);
 
 	strscpy(card->driver, DRV, sizeof(card->driver));
 	strscpy(card->shortname, "Pioneer DJM-T1", sizeof(card->shortname));
@@ -824,6 +948,8 @@ static void djmt1_disconnect(struct usb_interface *intf)
 	djmt1_free_urbs(&chip->capture);
 	djmt1_free_urbs(&chip->playback);
 	mutex_unlock(&chip->mutex);
+	/* A restart queued before the kill finds shutdown set and returns. */
+	cancel_work_sync(&chip->restart_work);
 	snd_card_free_when_closed(chip->card);
 	usb_set_intfdata(intf, NULL);
 }
