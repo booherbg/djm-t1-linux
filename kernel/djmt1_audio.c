@@ -239,6 +239,18 @@ static void djmt1_resubmit(struct djmt1_stream *s, struct urb *urb)
 	atomic_dec(&s->in_flight);
 	s->st.resubmit_errs++;
 	s->st.last_resubmit_err = err;
+	/* Being killed (prepare, hw_free) or unplugged: nothing to report. */
+	if (err == -EPERM || err == -ENODEV || err == -ESHUTDOWN)
+		return;
+	/*
+	 * The URB is lost, and each loss shortens the queue until the stream
+	 * stops moving while ALSA still thinks it runs. Report an xrun, so
+	 * the application restarts the stream through prepare.
+	 */
+	dev_err_ratelimited(&s->chip->intf->dev,
+			    "%s URB resubmit failed (%d), stopping the stream\n",
+			    s == &s->chip->capture ? "capture" : "playback", err);
+	snd_pcm_stop_xrun(s->substream);
 }
 
 /* A capture run of ZERO_ONSET_PKTS all-zero packets: record when, and say so. */
@@ -361,7 +373,9 @@ static void djmt1_out_complete(struct urb *urb)
 		if (!memchr_inv(pkt, 0, PKT_OUT_BYTES))
 			s->st.zero_pkts++;
 	}
-	djmt1_resubmit(s, urb);
+	/* An xrun inside djmt1_transfer() may have stopped the stream. */
+	if (atomic_read(&s->running))
+		djmt1_resubmit(s, urb);
 }
 
 static int djmt1_alloc_urbs(struct djmt1 *chip, struct djmt1_stream *s,
@@ -509,6 +523,14 @@ static int djmt1_trigger(struct snd_pcm_substream *ss, int cmd)
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
+		/*
+		 * A START that failed part way leaves the stream PREPARED, so it
+		 * can be retried without a prepare to reap what it queued.
+		 * Resubmitting a queued URB would trip usb_submit_urb()'s
+		 * "submitted while active" warning.
+		 */
+		if (atomic_read(&s->in_flight))
+			return -EBUSY;
 		djmt1_begin_session(s);
 		atomic_set(&s->running, 1);
 		for (u = 0; u < s->nurb; u++) {
@@ -517,6 +539,8 @@ static int djmt1_trigger(struct snd_pcm_substream *ss, int cmd)
 			if (ret) {
 				atomic_dec(&s->in_flight);
 				atomic_set(&s->running, 0);
+				while (u--)
+					usb_unlink_urb(s->urb[u]);
 				return ret;
 			}
 		}
