@@ -145,7 +145,8 @@ struct djmt1 {
 
 static const struct snd_pcm_hardware djmt1_hw = {
 	.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_INTERLEAVED |
-		SNDRV_PCM_INFO_BLOCK_TRANSFER | SNDRV_PCM_INFO_MMAP_VALID,
+		SNDRV_PCM_INFO_BLOCK_TRANSFER | SNDRV_PCM_INFO_MMAP_VALID |
+		SNDRV_PCM_INFO_BATCH,
 	.formats = SNDRV_PCM_FMTBIT_S24_3LE,
 	.rates = SNDRV_PCM_RATE_48000,
 	.rate_min = RATE, .rate_max = RATE,
@@ -452,8 +453,19 @@ static struct djmt1_stream *djmt1_stream_of(struct snd_pcm_substream *ss)
 
 static int djmt1_open(struct snd_pcm_substream *ss)
 {
+	struct djmt1_stream *s = djmt1_stream_of(ss);
+	int err;
+
 	ss->runtime->hw = djmt1_hw;
-	return 0;
+	/*
+	 * The hw pointer moves a whole URB (npkt ms) per completion. A shorter
+	 * period would elapse several at a time, and a buffer of two such
+	 * periods overruns on the first completion.
+	 */
+	err = snd_pcm_hw_constraint_minmax(ss->runtime,
+					   SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
+					   s->npkt * FRAMES_PER_PKT, UINT_MAX);
+	return err < 0 ? err : 0;
 }
 
 static int djmt1_close(struct snd_pcm_substream *ss)

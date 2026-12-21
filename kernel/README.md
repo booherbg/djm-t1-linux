@@ -99,6 +99,10 @@ the soundcard from this module.
 | `npkt` | 8 | 1-ms iso packets per URB, 1 to 64. The hw pointer, and so ALSA's period wakeups, move in `npkt`-ms steps. |
 | `nurb` | 4 | URBs in flight per direction, 2 to 16. Playback is copied out of the PCM ring `npkt` x `nurb` ms before it reaches the wire. |
 
+The period can be no shorter than one URB (`npkt` x 48 frames, 384 at the
+default): the pointer moves a whole URB per completion. For Mixxx periods of
+128 or 256 frames, load with `npkt=1` (or 2) and keep `nurb` at 3 or more.
+
 Both are read when the module loads. With nothing holding the card open:
 `sudo modprobe -r djmt1_audio && sudo modprobe djmt1_audio npkt=2 nurb=4`;
 for every boot, put `options djmt1_audio npkt=2 nurb=4` in
