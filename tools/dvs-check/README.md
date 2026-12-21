@@ -3,6 +3,9 @@
 Two tools for when vinyl control misbehaves on the appliance. They answer the
 first question in any DVS fault: is the mixer sending the timecode, and can
 Mixxx's decoder read it? Background in [docs/dvs-timecode.md](../../docs/dvs-timecode.md).
+For checking an update rather than chasing a fault, [tests/](../../tests/README.md)
+builds on them: `dvs-health` while Mixxx runs, and recordings judged and compared
+by `dvs_analyze.py`.
 
 ## dvs-capture.sh
 
@@ -20,7 +23,8 @@ near -110 dBFS is silence: the mixer is not sending that turntable (see register
 
 ## tcline
 
-Mixxx's own xwax decoder, run over that recording, reporting every half second:
+Mixxx's own xwax decoder, run over that recording (or a WAV from
+`tests/pi/dvs-golden`), reporting every half second:
 
 ```sh
 ./tcline /tmp/cap.raw 0 serato_2a     # CH1 (USB 1/2), Serato CV02 side A
@@ -34,7 +38,8 @@ Mixxx's own xwax decoder, run over that recording, reporting every half second:
 `pitch` is the speed the decoder hears (1.000 = 33⅓ at 0%), `pos` the place on
 the record in milliseconds, `valid` how many of the half-second's blocks gave a
 position. A steady pitch with no position usually means the wrong timecode
-type: try the other side.
+type: try the other side. `tcline -m` prints every 10 ms block instead, for
+programs (`tests/dvs/dvs_analyze.py` reads it).
 
 It is built from Mixxx's copy of xwax (`lib/xwax/` in a Mixxx checkout), as a
 static aarch64 binary on a PC (Debian or WSL with `gcc-aarch64-linux-gnu`):
@@ -47,6 +52,8 @@ scp tcline griz@djm-t1.local:
 ```
 
 The decoder builds its lookup table in `/tmp` the first time (a few seconds).
+On a Mac or PC, the same line with `cc` in place of the cross-compiler and
+without `-static` gives a native `tcline`; `dvs_analyze.py` builds one itself.
 
 ## vcdebug.js
 
