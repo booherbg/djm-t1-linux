@@ -120,6 +120,7 @@ struct djmt1_stream {
 	struct urb *urb[MAX_NURB];
 	unsigned int nurb;       /* URBs allocated */
 	unsigned int npkt;       /* iso packets per URB */
+	unsigned int interval;   /* urb->interval, from the endpoint descriptor */
 	unsigned int hwptr;      /* frame offset into the ALSA ring */
 	unsigned int period_pos; /* frames since last period elapse */
 	atomic_t running;
@@ -397,7 +398,7 @@ static int djmt1_alloc_urbs(struct djmt1 *chip, struct djmt1_stream *s,
 		urb->pipe = (ep & USB_DIR_IN) ?
 			usb_rcvisocpipe(chip->udev, ep & 0x0f) :
 			usb_sndisocpipe(chip->udev, ep & 0x0f);
-		urb->interval = 1;
+		urb->interval = s->interval;
 		urb->transfer_flags = URB_ISO_ASAP;
 		urb->number_of_packets = s->npkt;
 		urb->transfer_buffer_length = pkt * s->npkt;
@@ -650,6 +651,49 @@ static void djmt1_proc_read(struct snd_info_entry *entry,
 	djmt1_proc_stream(buf, "playback", &chip->playback, false);
 }
 
+static const char * const djmt1_sync_names[] = {
+	"no sync", "async", "adaptive", "sync",
+};
+
+static const char * const djmt1_usage_names[] = {
+	"data", "feedback", "implicit feedback data", "reserved usage",
+};
+
+/*
+ * Look up one endpoint of alt 1, log how it describes itself, and return its
+ * service interval in urb->interval units: 2^(bInterval-1) microframes at
+ * high speed, frames at full speed. The driver assumes one packet per 1 ms.
+ */
+static int djmt1_check_ep(struct djmt1 *chip, unsigned int addr)
+{
+	struct usb_device *udev = chip->udev;
+	struct usb_host_endpoint *ep;
+	unsigned int interval;
+	u8 attr, b;
+
+	ep = usb_pipe_endpoint(udev, (addr & USB_DIR_IN) ?
+			       usb_rcvisocpipe(udev, addr & 0x0f) :
+			       usb_sndisocpipe(udev, addr & 0x0f));
+	if (!ep || !usb_endpoint_xfer_isoc(&ep->desc)) {
+		dev_err(&chip->intf->dev,
+			"EP 0x%02x is missing or not isochronous\n", addr);
+		return -ENODEV;
+	}
+	attr = ep->desc.bmAttributes;
+	b = clamp_val(ep->desc.bInterval, 1, 16);
+	interval = 1U << (b - 1);
+	dev_info(&chip->intf->dev,
+		 "EP 0x%02x: iso, %s, %s, wMaxPacketSize %d, bInterval %u\n",
+		 addr, djmt1_sync_names[(attr & USB_ENDPOINT_SYNCTYPE) >> 2],
+		 djmt1_usage_names[(attr & USB_ENDPOINT_USAGE_MASK) >> 4],
+		 usb_endpoint_maxp(&ep->desc), ep->desc.bInterval);
+	if (interval != (udev->speed >= USB_SPEED_HIGH ? 8U : 1U))
+		dev_warn(&chip->intf->dev,
+			 "EP 0x%02x is not serviced every 1 ms, which the 48-frame packets assume\n",
+			 addr);
+	return interval;
+}
+
 static int djmt1_probe(struct usb_interface *intf,
 		       const struct usb_device_id *id)
 {
@@ -705,6 +749,14 @@ static int djmt1_probe(struct usb_interface *intf,
 	err = usb_set_interface(udev, IFACE, ALT);
 	if (err < 0)
 		goto fail;
+	err = djmt1_check_ep(chip, EP_IN);
+	if (err < 0)
+		goto fail;
+	chip->capture.interval = err;
+	err = djmt1_check_ep(chip, EP_OUT);
+	if (err < 0)
+		goto fail;
+	chip->playback.interval = err;
 	err = djmt1_alloc_urbs(chip, &chip->capture, EP_IN, djmt1_in_complete);
 	if (err < 0)
 		goto fail_urbs;
