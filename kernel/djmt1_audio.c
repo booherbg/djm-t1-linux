@@ -26,6 +26,7 @@
 //
 // Build (out-of-tree): make -C kernel   (needs the running kernel's build tree)
 
+#include <linux/atomic.h>
 #include <linux/init.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -179,7 +180,13 @@ static void djmt1_transfer(struct djmt1_stream *s, unsigned char *pkt,
 			memcpy(pkt + i * FRAME_BYTES,
 			       rt->dma_area + off * FRAME_BYTES, FRAME_BYTES);
 	}
-	s->hwptr = (s->hwptr + nframes) % buf_frames;
+	/*
+	 * The pointer callback reads hwptr on other CPUs (any PCM ioctl can
+	 * call it): order the frames copied above before the pointer that
+	 * hands them to the application (capture), or that lets it overwrite
+	 * them (playback).
+	 */
+	smp_store_release(&s->hwptr, (s->hwptr + nframes) % buf_frames);
 	s->period_pos += nframes;
 	if (s->period_pos >= rt->period_size) {
 		s->period_pos %= rt->period_size;
@@ -586,7 +593,8 @@ static int djmt1_trigger(struct snd_pcm_substream *ss, int cmd)
 
 static snd_pcm_uframes_t djmt1_pointer(struct snd_pcm_substream *ss)
 {
-	return djmt1_stream_of(ss)->hwptr;
+	/* Pairs with the release in djmt1_transfer(). */
+	return smp_load_acquire(&djmt1_stream_of(ss)->hwptr);
 }
 
 static const struct snd_pcm_ops djmt1_ops = {
