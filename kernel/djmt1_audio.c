@@ -29,6 +29,7 @@
 #include <linux/init.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/timekeeping.h>
@@ -137,6 +138,8 @@ struct djmt1 {
 	struct djmt1_stream capture; /* device -> host, EP_IN  */
 	struct djmt1_stream playback;/* host -> device, EP_OUT */
 	spinlock_t lock;
+	struct mutex mutex;          /* URB kill/free against unplug */
+	bool shutdown;               /* unplugged: the URBs are gone */
 };
 
 static const struct snd_pcm_hardware djmt1_hw = {
@@ -459,15 +462,26 @@ static int djmt1_close(struct snd_pcm_substream *ss)
 
 static int djmt1_hw_free(struct snd_pcm_substream *ss)
 {
-	djmt1_kill_urbs(djmt1_stream_of(ss));
+	struct djmt1 *chip = snd_pcm_substream_chip(ss);
+
+	mutex_lock(&chip->mutex);
+	if (!chip->shutdown)
+		djmt1_kill_urbs(djmt1_stream_of(ss));
+	mutex_unlock(&chip->mutex);
 	return 0;
 }
 
 static int djmt1_prepare(struct snd_pcm_substream *ss)
 {
+	struct djmt1 *chip = snd_pcm_substream_chip(ss);
 	struct djmt1_stream *s = djmt1_stream_of(ss);
 	unsigned int u;
 
+	mutex_lock(&chip->mutex);
+	if (chip->shutdown) {
+		mutex_unlock(&chip->mutex);
+		return -ENODEV;
+	}
 	/*
 	 * No usb_set_interface() here: probe already selected alt 1, and
 	 * re-selecting it resets both endpoints, killing the other direction's
@@ -480,6 +494,7 @@ static int djmt1_prepare(struct snd_pcm_substream *ss)
 		for (u = 0; u < s->nurb; u++)
 			memset(s->urb[u]->transfer_buffer, 0,
 			       PKT_OUT_BYTES * s->npkt);
+	mutex_unlock(&chip->mutex);
 	return 0;
 }
 
@@ -661,6 +676,7 @@ static int djmt1_probe(struct usb_interface *intf,
 	chip->intf = intf;
 	chip->card = card;
 	spin_lock_init(&chip->lock);
+	mutex_init(&chip->mutex);
 
 	strscpy(card->driver, DRV, sizeof(card->driver));
 	strscpy(card->shortname, "Pioneer DJM-T1", sizeof(card->shortname));
@@ -723,11 +739,19 @@ static void djmt1_disconnect(struct usb_interface *intf)
 
 	if (!chip)
 		return;
+	/*
+	 * After this no new PCM ioctl reaches the driver, but a prepare or
+	 * hw_free already inside it may still be walking the URBs: free them
+	 * under the mutex those hold, and make the next one a no-op.
+	 */
 	snd_card_disconnect(chip->card);
+	mutex_lock(&chip->mutex);
+	chip->shutdown = true;
 	atomic_set(&chip->capture.running, 0);
 	atomic_set(&chip->playback.running, 0);
 	djmt1_free_urbs(&chip->capture);
 	djmt1_free_urbs(&chip->playback);
+	mutex_unlock(&chip->mutex);
 	snd_card_free_when_closed(chip->card);
 	usb_set_intfdata(intf, NULL);
 }
