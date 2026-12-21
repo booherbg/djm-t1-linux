@@ -46,12 +46,28 @@
 #define FRAMES_PER_PKT (PKT_OUT_BYTES / FRAME_BYTES) /* 48 */
 #define RATE 48000
 #define CHANNELS 6
-#define NPKT 8                                  /* iso packets per URB */
-#define NURB 4                                  /* URBs in flight per direction */
+#define MAX_NPKT 64                             /* iso packets (1 ms each) per URB */
+#define MAX_NURB 16                             /* URBs in flight per direction */
+
+/*
+ * Latency knobs. Each URB carries npkt 1-ms packets, and nurb of them are kept
+ * queued per direction, so playback leaves the PCM ring (npkt * nurb) ms before
+ * it reaches the wire, and the hw pointer moves in npkt-ms steps. Read once at
+ * probe: change them with modprobe options and reload the module.
+ */
+static unsigned int npkt = 8;
+module_param(npkt, uint, 0444);
+MODULE_PARM_DESC(npkt, "Iso packets (1 ms each) per URB, 1-64 (default 8)");
+
+static unsigned int nurb = 4;
+module_param(nurb, uint, 0444);
+MODULE_PARM_DESC(nurb, "URBs in flight per direction, 2-16 (default 4)");
 
 struct djmt1_stream {
 	struct snd_pcm_substream *substream;
-	struct urb *urb[NURB];
+	struct urb *urb[MAX_NURB];
+	unsigned int nurb;       /* URBs allocated */
+	unsigned int npkt;       /* iso packets per URB */
 	unsigned int hwptr;      /* frame offset into the ALSA ring */
 	unsigned int period_pos; /* frames since last period elapse */
 	atomic_t running;
@@ -171,10 +187,10 @@ static int djmt1_alloc_urbs(struct djmt1 *chip, struct djmt1_stream *s,
 			    unsigned int ep, usb_complete_t complete)
 {
 	unsigned int pkt = (ep & USB_DIR_IN) ? PKT_IN_BYTES : PKT_OUT_BYTES;
-	int u, p;
+	unsigned int u, p;
 
-	for (u = 0; u < NURB; u++) {
-		struct urb *urb = usb_alloc_urb(NPKT, GFP_KERNEL);
+	for (u = 0; u < s->nurb; u++) {
+		struct urb *urb = usb_alloc_urb(s->npkt, GFP_KERNEL);
 
 		if (!urb)
 			return -ENOMEM;
@@ -185,14 +201,14 @@ static int djmt1_alloc_urbs(struct djmt1 *chip, struct djmt1_stream *s,
 			usb_sndisocpipe(chip->udev, ep & 0x0f);
 		urb->interval = 1;
 		urb->transfer_flags = URB_ISO_ASAP;
-		urb->number_of_packets = NPKT;
-		urb->transfer_buffer_length = pkt * NPKT;
+		urb->number_of_packets = s->npkt;
+		urb->transfer_buffer_length = pkt * s->npkt;
 		urb->context = s;
 		urb->complete = complete;
-		urb->transfer_buffer = kzalloc(pkt * NPKT, GFP_KERNEL);
+		urb->transfer_buffer = kzalloc(pkt * s->npkt, GFP_KERNEL);
 		if (!urb->transfer_buffer)
 			return -ENOMEM;
-		for (p = 0; p < NPKT; p++) {
+		for (p = 0; p < s->npkt; p++) {
 			urb->iso_frame_desc[p].offset = p * pkt;
 			urb->iso_frame_desc[p].length = pkt;
 		}
@@ -202,9 +218,9 @@ static int djmt1_alloc_urbs(struct djmt1 *chip, struct djmt1_stream *s,
 
 static void djmt1_free_urbs(struct djmt1_stream *s)
 {
-	int u;
+	unsigned int u;
 
-	for (u = 0; u < NURB; u++) {
+	for (u = 0; u < MAX_NURB; u++) {
 		if (s->urb[u]) {
 			usb_kill_urb(s->urb[u]);
 			kfree(s->urb[u]->transfer_buffer);
@@ -220,10 +236,10 @@ static void djmt1_free_urbs(struct djmt1_stream *s)
  */
 static void djmt1_kill_urbs(struct djmt1_stream *s)
 {
-	int u;
+	unsigned int u;
 
 	atomic_set(&s->running, 0);
-	for (u = 0; u < NURB; u++)
+	for (u = 0; u < s->nurb; u++)
 		usb_kill_urb(s->urb[u]);
 }
 
@@ -255,7 +271,7 @@ static int djmt1_hw_free(struct snd_pcm_substream *ss)
 static int djmt1_prepare(struct snd_pcm_substream *ss)
 {
 	struct djmt1_stream *s = djmt1_stream_of(ss);
-	int u;
+	unsigned int u;
 
 	/*
 	 * No usb_set_interface() here: probe already selected alt 1, and
@@ -266,20 +282,22 @@ static int djmt1_prepare(struct snd_pcm_substream *ss)
 	s->hwptr = 0;
 	s->period_pos = 0;
 	if (ss->stream == SNDRV_PCM_STREAM_PLAYBACK)
-		for (u = 0; u < NURB; u++)
-			memset(s->urb[u]->transfer_buffer, 0, PKT_OUT_BYTES * NPKT);
+		for (u = 0; u < s->nurb; u++)
+			memset(s->urb[u]->transfer_buffer, 0,
+			       PKT_OUT_BYTES * s->npkt);
 	return 0;
 }
 
 static int djmt1_trigger(struct snd_pcm_substream *ss, int cmd)
 {
 	struct djmt1_stream *s = djmt1_stream_of(ss);
-	int u, ret;
+	unsigned int u;
+	int ret;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 		atomic_set(&s->running, 1);
-		for (u = 0; u < NURB; u++) {
+		for (u = 0; u < s->nurb; u++) {
 			ret = usb_submit_urb(s->urb[u], GFP_ATOMIC);
 			if (ret) {
 				atomic_set(&s->running, 0);
@@ -353,6 +371,10 @@ static int djmt1_probe(struct usb_interface *intf,
 
 	chip->capture.substream = chip->pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
 	chip->playback.substream = chip->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
+	chip->capture.npkt = clamp_val(npkt, 1, MAX_NPKT);
+	chip->capture.nurb = clamp_val(nurb, 2, MAX_NURB);
+	chip->playback.npkt = chip->capture.npkt;
+	chip->playback.nurb = chip->capture.nurb;
 
 	err = usb_set_interface(udev, IFACE, ALT);
 	if (err < 0)
@@ -369,7 +391,9 @@ static int djmt1_probe(struct usb_interface *intf,
 		goto fail_urbs;
 
 	usb_set_intfdata(intf, chip);
-	dev_info(&intf->dev, "%s: Pioneer DJM-T1 ALSA card registered\n", DRV);
+	dev_info(&intf->dev,
+		 "%s: Pioneer DJM-T1 ALSA card registered (%u URBs x %u ms per direction)\n",
+		 DRV, chip->playback.nurb, chip->playback.npkt);
 	return 0;
 
 fail_urbs:

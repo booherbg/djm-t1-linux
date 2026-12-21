@@ -92,6 +92,19 @@ named from "DJM-T1". This module therefore sets an explicit card id
 auto-detach whatever kernel driver holds iface 0, so they would silently take
 the soundcard from this module.
 
+## Module parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `npkt` | 8 | 1-ms iso packets per URB, 1 to 64. The hw pointer, and so ALSA's period wakeups, move in `npkt`-ms steps. |
+| `nurb` | 4 | URBs in flight per direction, 2 to 16. Playback is copied out of the PCM ring `npkt` x `nurb` ms before it reaches the wire. |
+
+Both are read when the module loads. With nothing holding the card open:
+`sudo modprobe -r djmt1_audio && sudo modprobe djmt1_audio npkt=2 nurb=4`;
+for every boot, put `options djmt1_audio npkt=2 nurb=4` in
+`/etc/modprobe.d/djmt1_audio.conf`. The values in effect are in
+`/sys/module/djmt1_audio/parameters/` and in the module's probe line in `dmesg`.
+
 ## With the MIDI bridge
 
 The mixer sends no MIDI until it is armed and its HID pipe is polled, and this
