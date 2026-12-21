@@ -76,6 +76,7 @@ Note: `djm_arm` plus `amidi` alone will **not** show MIDI. Arming without the HI
 | `docs/WHITEPAPER.md` | full technical write-up: diagnosis, capture method, findings |
 | `docs/` | reverse-engineering method, MIDI map, USB protocol, HID analysis, DVS notes, next steps |
 | `tools/` | probe/capture scripts to extend the mapping, plus `bench-check.sh` hardware validation |
+| `tests/` | checks to run around an update of the DVS appliance: everything that needs no hardware (`run-offline.sh`), a live health check and golden-recording comparison for the Pi ([tests/README.md](tests/README.md)) |
 | `install.sh` | one-shot build + install of everything above |
 
 ## Mapping coverage

@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""dvs-golden: record the DJM-T1's six USB inputs to a WAV, with a JSON sidecar
+saying what was playing and which software recorded it, for dvs_analyze.py.
+
+    dvs-golden [SECONDS]                record (default 20 s); the card must be
+                                        free, so Mixxx must not be running
+    dvs-golden --stop-mixxx [SECONDS]   close Mixxx for the recording; the kiosk
+                                        starts it again afterwards (about 15 s)
+    dvs-golden --dry-run --stop-mixxx   say what it would do, touch nothing
+
+Options: --decks 1,2|1|2|none (the decks with a record playing, default 1,2),
+--timecode NAME (default: what Mixxx is set to for each deck), --any-pitch
+(the pitch faders are not at 0), --notes TEXT, --duplex (play silence to the
+six outputs while recording, as Mixxx does), --out DIR (default ~/dvs-captures).
+
+For a golden recording: both control records playing at 33 1/3 with the pitch
+faders at 0, needles down, input selectors as they are for playing. It writes
+dvs-<host>-<date>-<time>.wav and .json and prints how to fetch and analyse them.
+
+With --stop-mixxx, run from a terminal, it asks you to stop the turntables
+first (a turning control record keeps its deck playing, and Mixxx asks "A deck
+is currently playing. Exit Mixxx?" before closing, a question nobody can answer
+from here), then, once Mixxx has closed, to start them again and press Enter.
+Without a terminal, or with --yes, it does not ask; --settle SECONDS waits that
+long after Mixxx has closed. If a deck is playing then, Mixxx's question holds
+it open and it is ended with SIGTERM after 30 s, as mixxx-kiosk restart does.
+
+How Mixxx is stopped without powering the Pi off (AGENTS.md, "Editing Mixxx's
+settings on the Pi"): a clean Mixxx exit makes the kiosk supervisor power off,
+so the supervisor is frozen (SIGSTOP) first and the kiosk's restart flag is set,
+then Mixxx is asked to close through the compositor, so it saves its settings,
+exactly as `mixxx-kiosk restart` does (and, like it, sent SIGTERM if it has not
+closed in 30 s, e.g. behind a dialog). Its parent being frozen, it stays a
+zombie, which is how its exit is seen. After the recording the supervisor is
+resumed, finds the flag and starts Mixxx again. The supervisor is resumed however
+this ends: on an error, Ctrl-C or a dropped SSH session (SIGHUP), and, if this
+is killed outright, by a detached watchdog a few minutes later. It refuses to
+run as root (the flag would go to the wrong place), while config mode or
+another dvs-golden runs, or when the supervisor is already frozen.
+
+Exit status: 0 recorded, 1 refused or failed (nothing recorded), 2 bad usage.
+
+SPDX-License-Identifier: MIT
+"""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+CARD_ID = "DJMT1Audio"
+CARD_DIR = "/proc/asound/" + CARD_ID
+MODULE = "djmt1_audio"
+DEVICE = "hw:" + CARD_ID
+APP_ID = "org.mixxx.Mixxx"
+BRIDGE_CLIENT = "Pioneer DJM-T1"
+HOME = os.path.expanduser("~")
+MIXXX_CFG = os.path.join(HOME, ".mixxx", "mixxx.cfg")
+FRAME_BYTES = 18
+CLOSE_GRACE = 30      # seconds, as mixxx-kiosk's close_mixxx
+TERM_GRACE = 10
+ANSWER_WAIT = 180     # seconds to wait for Enter at a question
+
+# Mixxx's vinyl types (src/vinylcontrol/defs_vinylcontrol.h) -> xwax names
+VINYL_TYPES = {
+    "Serato CV02 Vinyl, Side A": "serato_2a",
+    "Serato CV02 Vinyl, Side B": "serato_2b",
+    "Serato CD": "serato_cd",
+    "Traktor Scratch MK1 Vinyl, Side A": "traktor_a",
+    "Traktor Scratch MK1 Vinyl, Side B": "traktor_b",
+    "Traktor Scratch MK2 Vinyl, Side A (beta)": "traktor_mk2_a",
+    "Traktor Scratch MK2 Vinyl, Side B (beta)": "traktor_mk2_b",
+    "Traktor Scratch MK2 CD (beta)": "traktor_mk2_cd",
+    "MixVibes DVS V2 Vinyl": "mixvibes_v2",
+    "MixVibes 7\"": "mixvibes_7inch",
+    "Pioneer RekordBox DVS Control Vinyl, Side A": "pioneer_a",
+    "Pioneer RekordBox DVS Control Vinyl, Side B": "pioneer_b",
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def say(msg):
+    try:
+        print(f"dvs-golden: {msg}", flush=True)
+    except OSError:      # the SSH session that started it has gone: carry on regardless
+        pass
+
+
+def ask(question, timeout=ANSWER_WAIT):
+    """Print QUESTION and wait for Enter; False if none came in TIMEOUT seconds."""
+    say(question)
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    except (OSError, ValueError):
+        return False
+    return bool(ready) and sys.stdin.readline() != ""
+
+
+def read(path, default=None):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def run(cmd, timeout=10, env=None):
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+                           universal_newlines=True, env=env)
+        return r.returncode, r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+# --- what is running ------------------------------------------------------------
+
+def proc_stat(pid):
+    """(comm, state, ppid, starttime) of PID, or None if it is gone."""
+    text = read(f"/proc/{pid}/stat")
+    if not text:
+        return None
+    a, b = text.find("("), text.rfind(")")
+    rest = text[b + 2:].split()
+    return text[a + 1:b], rest[0], int(rest[1]), int(rest[19])
+
+
+def cmdline(pid):
+    return (read(f"/proc/{pid}/cmdline") or "").split("\0")[:-1]
+
+
+def pids_named(comm):
+    return sorted(int(d) for d in os.listdir("/proc")
+                  if d.isdigit() and (proc_stat(int(d)) or ("",))[0] == comm)
+
+
+def is_supervisor(pid):
+    c = cmdline(pid)
+    return len(c) == 2 and c[0].endswith("bash") and c[1].endswith("/.local/bin/mixxx-kiosk")
+
+
+def supervisors():
+    found = [p for p in (int(d) for d in os.listdir("/proc") if d.isdigit()) if is_supervisor(p)]
+    return sorted(found, key=lambda p: (proc_stat(p) or (0, 0, 0, 0))[3])
+
+
+def proc_uid(pid):
+    return os.stat(f"/proc/{pid}").st_uid
+
+
+def environ_of(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            pairs = f.read().split(b"\0")
+    except OSError:
+        return {}
+    return dict(p.decode(errors="replace").split("=", 1) for p in pairs if b"=" in p)
+
+
+def parse_kv(text):
+    out = {}
+    for line in (text or "").splitlines():
+        k, sep, v = line.partition(":")
+        if sep:
+            out[k.strip()] = v.strip()
+    if (text or "").strip() == "closed":
+        out["state"] = "closed"
+    return out
+
+
+def card_index():
+    m = re.search(r"card(\d+)$", os.path.realpath(CARD_DIR))
+    return int(m.group(1)) if m else None
+
+
+def pcm_state(card, d):
+    st = parse_kv(read(f"/proc/asound/card{card}/pcm0{d}/sub0/status", ""))
+    return st.get("state", "?"), st.get("owner_pid")
+
+
+def parse_mixxx_cfg(text):
+    """Mixxx's settings file: {"[Group]": {key: value}}."""
+    cfg, group = {}, None
+    for line in (text or "").splitlines():
+        line = line.rstrip("\r")
+        if line.startswith("[") and line.endswith("]"):
+            group = cfg.setdefault(line, {})
+        elif group is not None and line.strip():
+            k, _, v = line.partition(" ")
+            group[k] = v
+    return cfg
+
+
+def deck_plan(playing, timecode, any_pitch, cfg):
+    decks = {}
+    for deck in (1, 2):
+        g = cfg.get(f"[Channel{deck}]", {})
+        vtype = g.get("vinylcontrol_vinyl_type")
+        speed = g.get("vinylcontrol_speed_type")
+        name = timecode or VINYL_TYPES.get(vtype or "", "serato_2a")
+        pitch = None if any_pitch else (1.35 if speed and speed.startswith("45") else 1.0)
+        decks[str(deck)] = {"channels": [2 * deck - 1, 2 * deck], "playing": deck in playing,
+                            "timecode": name, "mixxx_vinyl_type": vtype, "mixxx_speed_type": speed,
+                            "expected_pitch": pitch if deck in playing else None}
+    return decks
+
+
+def parse_stats(text):
+    """The driver's counters file (/proc/asound/DJMT1Audio/stats), if it has one."""
+    if text is None:
+        return None
+    out = {}
+    for line in text.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        key, val = parts
+        if key.endswith(".zero_onset"):
+            out.setdefault(key, []).append(val)
+        else:
+            out[key] = int(val) if val.lstrip("-").isdigit() else val
+    return out
+
+
+def versions():
+    v = {"kernel": os.uname().release}
+    _, out = run(["dpkg-query", "-W", "-f", "${Package} ${Version}\\n", "mixxx-appliance", "djm-midi",
+                  "djmt1-audio*"])
+    for line in out.splitlines():
+        k, _, val = line.partition(" ")
+        if val:
+            v[k] = val
+    v[f"{MODULE}_srcversion"] = (read(f"/sys/module/{MODULE}/srcversion") or "").strip() or None
+    modinfo = shutil.which("modinfo") or next((p for p in ("/usr/sbin/modinfo", "/sbin/modinfo")
+                                               if os.access(p, os.X_OK)), None)
+    if modinfo:
+        rc, out = run([modinfo, "-F", "srcversion", MODULE])
+        v[f"{MODULE}_srcversion_installed"] = out.strip() if rc == 0 else None
+    params = f"/sys/module/{MODULE}/parameters"
+    if os.path.isdir(params):
+        v[f"{MODULE}_parameters"] = {p: (read(f"{params}/{p}") or "").strip() for p in sorted(os.listdir(params))}
+    return v
+
+
+def root_in_ram():
+    """True once readonly.sh has run: the root is an overlay held in RAM."""
+    for line in (read("/proc/mounts") or "").splitlines():
+        f = line.split()
+        if len(f) > 2 and f[1] == "/":
+            return f[2] == "overlay"
+    return False
+
+
+def bridge_pid():
+    _, out = run(["aconnect", "-l"])
+    m = re.search(r"client \d+: '" + re.escape(BRIDGE_CLIENT) + r"' \[[^]]*pid=(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+# --- stopping Mixxx without powering off --------------------------------------
+
+class Kiosk:
+    """The kiosk supervisor, frozen for the recording and always let go."""
+
+    def __init__(self, sup, mixxx):
+        self.sup, self.mixxx = sup, mixxx
+        st = proc_stat(mixxx)
+        if st is None:
+            raise Refused(f"Mixxx (pid {mixxx}) exited just now: is the kiosk restarting it? Try again in 20 s")
+        self.mixxx_start = st[3]
+        env = environ_of(sup)
+        # The supervisor's own XDG_RUNTIME_DIR, so the flag is the one it looks for.
+        self.runtime = env.get("XDG_RUNTIME_DIR") or f"/run/user/{proc_uid(sup)}"
+        self.display = env.get("WAYLAND_DISPLAY") or "wayland-0"
+        self.flag = os.path.join(self.runtime, "mixxx-kiosk.restart")   # as mixxx-kiosk names it
+        self.frozen = self.flagged = self.closing = False
+        self.watchdog = None
+
+    def mixxx_gone(self):
+        st = proc_stat(self.mixxx)
+        return st is None or st[1] == "Z" or st[3] != self.mixxx_start
+
+    def start_watchdog(self, deadline):
+        # If this process dies without its finally block running, the watchdog
+        # resumes the supervisor anyway. A SIGCONT to a running process does nothing.
+        return subprocess.Popen(
+            ["sh", "-c", f"sleep {int(deadline)}; kill -CONT {self.sup} 2>/dev/null"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+
+    def freeze(self, deadline):
+        self.watchdog = self.start_watchdog(deadline)
+        try:
+            os.kill(self.sup, signal.SIGSTOP)
+        except ProcessLookupError:
+            raise Refused(f"the kiosk supervisor (pid {self.sup}) has gone")
+        self.frozen = True
+        say(f"froze the kiosk supervisor (pid {self.sup}); if this is killed, `kill -CONT {self.sup}` resumes it")
+        with open(self.flag, "a"):
+            pass
+        self.flagged = True
+
+    def close_mixxx(self):
+        say(f"asking Mixxx (pid {self.mixxx}) to close, so it saves its settings")
+        self.closing = True
+        env = dict(os.environ, XDG_RUNTIME_DIR=self.runtime, WAYLAND_DISPLAY=self.display)
+        run(["wlrctl", "toplevel", "close", f"app_id:{APP_ID}"], env=env)
+        for sig, grace in ((None, CLOSE_GRACE), (signal.SIGTERM, TERM_GRACE), (signal.SIGKILL, 5)):
+            if sig is not None and not self.mixxx_gone():
+                say(f"Mixxx has not closed; sending {sig.name}, as mixxx-kiosk restart does")
+                try:
+                    os.kill(self.mixxx, sig)
+                except ProcessLookupError:
+                    pass
+            t0 = time.time()
+            while time.time() - t0 < grace:
+                if self.mixxx_gone():
+                    say(f"Mixxx has closed ({time.time() - t0:.0f} s)")
+                    return
+                time.sleep(0.5)
+        raise Refused(f"Mixxx (pid {self.mixxx}) would not stop")
+
+    def resume(self):
+        if self.flagged and not self.closing:
+            # Mixxx was never asked to close: no restart is due.
+            try:
+                os.unlink(self.flag)
+            except OSError:
+                pass
+        if self.frozen:
+            try:
+                os.kill(self.sup, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+            self.frozen = False
+            say("kiosk supervisor resumed" + ("; it starts Mixxx again" if self.closing else ""))
+        if self.watchdog and self.watchdog.poll() is None:
+            try:
+                os.killpg(self.watchdog.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+
+def lock(path):
+    """An exclusive lock held for the life of this process, or None if taken."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def config_mode_running(runtime):
+    path = os.path.join(runtime, "mixxx-config-mode", "lock")
+    if not os.path.exists(path):
+        return False
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+# --- recording ----------------------------------------------------------------
+
+def record(path, seconds, duplex):
+    fmt = ["-D", DEVICE, "-c", "6", "-f", "S24_3LE", "-r", "48000"]
+    player = None
+    if duplex:   # playback first, then capture, as PortAudio starts a duplex stream
+        player = subprocess.Popen(["aplay", "-q"] + fmt + ["-t", "raw", "-d", str(seconds + 3), "/dev/zero"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, universal_newlines=True)
+        time.sleep(0.3)
+    try:
+        r = subprocess.run(["arecord", "-q"] + fmt + ["-d", str(seconds), "-t", "wav", path],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, universal_newlines=True,
+                           timeout=seconds + 30)
+        return r.returncode, r.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"arecord was still running {seconds + 30} s later: the capture stream stalled"
+    finally:
+        if player and player.poll() is None:
+            player.terminate()
+            player.wait(5)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 epilog=__doc__.split("\n\n", 1)[1],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("seconds", nargs="?", type=int, default=20)
+    ap.add_argument("--stop-mixxx", action="store_true", help="close Mixxx for the recording, then restart it")
+    ap.add_argument("--decks", default="1,2", help="decks with a record playing: 1,2 | 1 | 2 | none")
+    ap.add_argument("--timecode", help="xwax timecode name for both decks (default: Mixxx's setting)")
+    ap.add_argument("--any-pitch", action="store_true", help="the pitch faders are not at 0")
+    ap.add_argument("--notes", default="")
+    ap.add_argument("--duplex", action="store_true", help="play silence to the outputs while recording")
+    ap.add_argument("--out", default=os.path.join(HOME, "dvs-captures"))
+    ap.add_argument("--name", help="file name without extension (default dvs-HOST-DATE-TIME)")
+    ap.add_argument("--yes", action="store_true", help="ask nothing (the default without a terminal)")
+    ap.add_argument("--settle", type=float, default=0, metavar="SECONDS",
+                    help="wait this long after Mixxx has closed before recording")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    if not 2 <= a.seconds <= 600:
+        ap.error("SECONDS must be 2 to 600")
+    try:
+        playing = set() if a.decks == "none" else {int(x) for x in a.decks.split(",")}
+    except ValueError:
+        ap.error("--decks takes 1,2 or 1 or 2 or none")
+    kiosk = None
+    old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    try:
+        for s in old:
+            signal.signal(s, stop)
+        if os.geteuid() == 0:
+            raise Refused("run it as the kiosk user, not root (the kiosk's restart flag lives in that user's"
+                          " runtime directory; a root run could leave the kiosk to power the Pi off)")
+        card = card_index() if os.path.exists(CARD_DIR) else None
+        if card is None:
+            raise Refused(f"no {CARD_ID} sound card: is the mixer on and plugged in?")
+        for tool in ("arecord",) + (("aplay",) if a.duplex else ()):
+            if not shutil.which(tool):
+                raise Refused(f"{tool} is missing (alsa-utils)")
+        os.makedirs(a.out, exist_ok=True)
+        free = shutil.disk_usage(a.out).free
+        need = a.seconds * 48000 * FRAME_BYTES + (50 << 20)
+        if free < need:
+            raise Refused(f"{a.out} has {free >> 20} MB free; {need >> 20} MB needed")
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        held = lock(os.path.join(runtime if os.path.isdir(runtime) else a.out, "dvs-golden.lock"))
+        if held is None:
+            raise Refused("another dvs-golden is running")
+
+        mixxx = [p for p in pids_named("mixxx") if (proc_stat(p) or ("", "Z"))[1] != "Z"]
+        sups = supervisors()
+        cap_state, owner = pcm_state(card, "c")
+        if len(mixxx) > 1:
+            raise Refused(f"more than one Mixxx is running ({mixxx}): config mode?")
+        if mixxx:
+            m = mixxx[0]
+            sup = (proc_stat(m) or (None, None, None))[2]
+            if sup is None:
+                raise Refused(f"Mixxx (pid {m}) exited just now: is the kiosk restarting it? Try again in 20 s")
+            if not a.stop_mixxx:
+                raise Refused(f"Mixxx (pid {m}) has the sound card. Run with --stop-mixxx to close it for the"
+                              " recording; the kiosk starts it again afterwards (about 15 s of no Mixxx)")
+            if not shutil.which("wlrctl"):
+                raise Refused("wlrctl is missing, so Mixxx cannot be asked to close cleanly")
+            if not is_supervisor(sup):
+                raise Refused(f"Mixxx (pid {m}) was not started by the kiosk supervisor (its parent is {sup}:"
+                              f" {' '.join(cmdline(sup)) or '?'}); close it yourself first")
+            if (proc_stat(sup) or ("", "T"))[1] == "T":
+                raise Refused(f"the kiosk supervisor (pid {sup}) is already frozen: config mode or another"
+                              f" tool is using it. If nothing is: kill -CONT {sup}")
+            kiosk = Kiosk(sup, m)
+            if config_mode_running(kiosk.runtime):
+                raise Refused("mixxx-config-mode is running")
+        elif sups:
+            raise Refused(f"the kiosk supervisor (pid {sups[0]}) is running but Mixxx is not: it may be starting"
+                          " Mixxx right now. Try again once Mixxx is up, with --stop-mixxx")
+        elif cap_state != "closed":
+            raise Refused(f"the capture device is busy ({cap_state}, pid {owner})")
+
+        cfg = parse_mixxx_cfg(read(MIXXX_CFG, ""))
+        decks = deck_plan(playing, a.timecode, a.any_pitch, cfg)
+        host = socket.gethostname()
+        name = a.name or f"dvs-{host}-{time.strftime('%Y%m%d-%H%M%S')}"
+        wav = os.path.join(a.out, name + ".wav")
+        what = ", ".join(f"deck {k} {d['timecode']}" for k, d in decks.items() if d["playing"]) or "no deck"
+        say(f"{a.seconds} s from {DEVICE} ({what} playing){' with silence played out' if a.duplex else ''}"
+            f" -> {wav}")
+        if a.dry_run:
+            say("dry run: " + (f"would freeze the supervisor (pid {kiosk.sup}), set {kiosk.flag}, close Mixxx"
+                               f" (pid {kiosk.mixxx}), record, and resume the supervisor" if kiosk else
+                               "the card is free; would record"))
+            return 0
+
+        interactive = kiosk is not None and not a.yes and sys.stdin.isatty()
+        if interactive and playing and not ask(
+                "Mixxx will not close quietly while a deck plays, and a turning control record keeps its deck"
+                " playing. Stop the turntables (needles can stay down), then press Enter. Ctrl-C gives up."):
+            raise Refused("no answer; nothing was changed")
+        stats_before = parse_stats(read(CARD_DIR + "/stats"))
+        if kiosk:
+            kiosk.freeze(CLOSE_GRACE + TERM_GRACE + 5 + (ANSWER_WAIT if interactive else 0) + a.settle
+                         + a.seconds + 30 + 60)
+            kiosk.close_mixxx()
+        for _ in range(20):            # the zombie has let go of its files; wait for the card to say so
+            if pcm_state(card, "c")[0] == "closed" and pcm_state(card, "p")[0] == "closed":
+                break
+            time.sleep(0.25)
+        else:
+            raise Refused("the sound card is still open after Mixxx closed: {} / {}".format(
+                pcm_state(card, "c"), pcm_state(card, "p")))
+        if interactive and playing:
+            if not ask(f"Mixxx is closed. Start the {'records' if len(playing) > 1 else 'record'} on deck"
+                       f" {' and '.join(str(d) for d in sorted(playing))} (33 1/3"
+                       f"{'' if a.any_pitch else ', pitch fader at 0'}), let them settle, then press Enter."):
+                raise Refused(f"no answer in {ANSWER_WAIT} s; nothing recorded")
+        if a.settle:
+            time.sleep(a.settle)
+        started = datetime.datetime.now().astimezone()
+        say("recording")
+        rc, err = record(wav + ".part", a.seconds, a.duplex)
+        stats_after = parse_stats(read(CARD_DIR + "/stats"))
+        if kiosk:
+            kiosk.resume()
+        if rc != 0:
+            try:
+                os.unlink(wav + ".part")
+            except OSError:
+                pass
+            raise Refused(f"arecord failed ({rc}): {err}")
+        os.replace(wav + ".part", wav)
+        sidecar = {
+            "tool": "dvs-golden", "format": 1,
+            "recorded": started.isoformat(timespec="seconds"),
+            "host": host, "seconds": a.seconds, "device": DEVICE, "duplex": a.duplex,
+            "wav": os.path.basename(wav),
+            "notes": a.notes,
+            "decks": decks,
+            "channels": ["USB1 CH1 phono L", "USB2 CH1 phono R", "USB3 CH2 phono L", "USB4 CH2 phono R",
+                         "USB5 REC OUT L", "USB6 REC OUT R"],
+            "versions": versions(),
+            "bridge_pid": bridge_pid(),
+            "mixxx_stopped_for_it": kiosk is not None,
+            "driver_stats_before": stats_before,
+            "driver_stats_after": stats_after,
+            "arecord_messages": err,
+        }
+        with open(os.path.join(a.out, name + ".json.part"), "w") as f:
+            json.dump(sidecar, f, indent=1)
+            f.write("\n")
+        os.replace(os.path.join(a.out, name + ".json.part"), os.path.join(a.out, name + ".json"))
+        say(f"wrote {wav} and {name}.json")
+        if root_in_ram() and not os.path.realpath(a.out).startswith("/data/"):
+            say("the root is read-only and held in RAM (readonly.sh): this recording is gone at the next"
+                " reboot, so fetch it now (or record into /data with --out)")
+        if kiosk:
+            for _ in range(60):
+                back = [p for p in pids_named("mixxx") if p != kiosk.mixxx]
+                if back:
+                    say(f"Mixxx is starting again (pid {back[0]})")
+                    break
+                time.sleep(1)
+            else:
+                say("Mixxx has not started again within 60 s: look at the panel (dvs-health says more)")
+        out = os.path.abspath(a.out)
+        where = os.path.relpath(out, HOME) if out.startswith(HOME + os.sep) else out
+        user = os.environ.get("USER") or "griz"
+        say(f"to analyse it, on the computer, from the djm-t1-linux checkout:\n"
+            f"  scp '{user}@{host}.local:{where}/{name}.*' .\n"
+            f"  python3 tests/dvs/dvs_analyze.py {name}.wav [--baseline good.verdict.json]")
+        return 0
+    except Refused as e:
+        say(str(e))
+        return 1
+    finally:
+        if kiosk:
+            kiosk.resume()
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

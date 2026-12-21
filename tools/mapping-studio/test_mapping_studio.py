@@ -1301,8 +1301,21 @@ class TestRtMidiReconnect(unittest.TestCase):
         # The failure this guards: the studio said "connected" on a handle whose
         # device had been unplugged, so it looked like the controller had gone
         # quiet rather than like a stale handle.
+        # A stand-in for python-rtmidi listing some other device, so this runs
+        # on hosts without it too (there _open_input gives up before the port
+        # search, leaving the status at "stopped").
+        class MidiIn:
+            def get_ports(self):
+                return ["Some Other Device"]
+
         b = self.backend()
-        self.assertFalse(b._open_input())
+        fake = type("rtmidi", (), {"MidiIn": MidiIn})
+        orig = midi.RtMidiBackend.__dict__["_mod"]      # the staticmethod itself
+        midi.RtMidiBackend._mod = staticmethod(lambda: fake)
+        try:
+            self.assertFalse(b._open_input())
+        finally:
+            midi.RtMidiBackend._mod = orig
         self.assertIn("waiting for", b.status)
 
     def test_stop_releases_both_ports(self):

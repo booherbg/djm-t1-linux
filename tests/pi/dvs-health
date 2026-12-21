@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""dvs-health: is the DJM-T1 DVS appliance working right now? Run it on the Pi.
+
+    dvs-health               every check, one line each, then a summary line
+    dvs-health -v            ... with the driver's counters, versions, log lines in full
+    dvs-health -q            the summary line only
+    dvs-health --json        the results as JSON
+    dvs-health --watch 10    a timestamped summary line every 10 s until Ctrl-C,
+                             to catch the intermittent all-zero mute as it starts
+
+It only reads: /proc, /sys, aconnect, journalctl, systemctl --user, dpkg. It is
+safe while Mixxx runs and never stops, restarts or reconfigures anything. One
+part needs root: the levels in Mixxx's capture buffer are read from Mixxx's
+memory (/proc/PID/mem, as Mixxx itself sees them), for which it runs itself
+again through `sudo -n` (passwordless on the appliance); --no-sudo skips that.
+
+Checks: the mixer on USB; the djmt1_audio driver loaded, and the same build as
+the one installed; the DJMT1Audio card; both PCM streams RUNNING for Mixxx and
+moving; the capture audio Mixxx is reading (levels, and the all-zero
+signature: every input exactly 0, which real silence never is); the driver's
+counters, if it has /proc/asound/DJMT1Audio/stats; the MIDI bridge and Mixxx's
+connection to it; Mixxx and the kiosk supervisor; the deployed mapping and skin
+against Mixxx's start time; the kiosk's and the kernel's recent log lines; the
+Pi's power (under-voltage) state.
+
+Exit status: 0 healthy (warnings allowed), 1 a check failed, 2 bad usage.
+
+SPDX-License-Identifier: MIT
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+CARD_ID = "DJMT1Audio"
+CARD_DIR = "/proc/asound/" + CARD_ID
+MODULE = "djmt1_audio"
+USB_VENDOR = "08e4"                 # Pioneer
+BRIDGE_CLIENT = "Pioneer DJM-T1"    # djm_midi's ALSA sequencer client
+BRIDGE_SERVICE = "djm-midi-kernel"
+HOME = os.path.expanduser("~")
+CONTROLLERS = os.path.join(HOME, ".mixxx", "controllers")
+SKIN = os.path.join(HOME, ".mixxx", "skins", "Terminal-wide")
+NAMES = ["USB1", "USB2", "USB3", "USB4", "USB5", "USB6"]
+FRAME = 18
+FULL_SCALE = float(1 << 23)
+ZERO_ONSET_MS = 50                  # the driver's ZERO_ONSET_PKTS: a run this long is a dropout
+
+
+# --- small helpers ------------------------------------------------------------
+
+def read(path, default=None):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def run(cmd, timeout=10, env=None):
+    """(exit status, stdout); 127 when the program is missing. Never raises."""
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+                           universal_newlines=True, env=env)
+        return r.returncode, r.stdout
+    except FileNotFoundError:
+        return 127, ""
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def which(name, *extra):
+    return shutil.which(name) or next((p for p in extra if os.access(p, os.X_OK)), None)
+
+
+def user_env():
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return env
+
+
+def dbfs(x):
+    return round(20 * math.log10(x / FULL_SCALE), 1) if x > 0 else -200.0
+
+
+# --- parsers (pure, tested on the Mac by tests/pi/test_pi_tools.py) -----------
+
+def parse_kv(text):
+    """'key: value' lines (/proc/asound status and hw_params files)."""
+    out = {}
+    for line in (text or "").splitlines():
+        k, sep, v = line.partition(":")
+        if sep:
+            out[k.strip()] = v.strip()
+    if (text or "").strip() == "closed":
+        out["state"] = "closed"
+    return out
+
+
+def parse_proc_stat(text):
+    """/proc/PID/stat -> (comm, state, ppid, starttime in clock ticks)."""
+    if not text:
+        return None
+    a, b = text.find("("), text.rfind(")")
+    rest = text[b + 2:].split()
+    return text[a + 1:b], rest[0], int(rest[1]), int(rest[19])
+
+
+def parse_aconnect(text):
+    """aconnect -l -> {client id: {name, type, pid, ports: {port: {name, to, from}}}}."""
+    clients, cur, port = {}, None, None
+    for line in (text or "").splitlines():
+        m = re.match(r"client (\d+): '(.*)' \[(.*)\]", line)
+        if m:
+            attrs = dict(a.split("=", 1) for a in m.group(3).split(",") if "=" in a)
+            cur = clients[int(m.group(1))] = {"name": m.group(2), "type": attrs.get("type"),
+                                              "pid": int(attrs["pid"]) if attrs.get("pid", "").isdigit() else None,
+                                              "ports": {}}
+            port = None
+            continue
+        m = re.match(r"\s+(\d+) '(.*)'", line)
+        if m and cur is not None:
+            port = cur["ports"][int(m.group(1))] = {"name": m.group(2).strip(), "to": [], "from": []}
+            continue
+        m = re.match(r"\s+(Connecting To|Connected From): (.*)", line)
+        if m and port is not None:
+            port["to" if m.group(1) == "Connecting To" else "from"] += [x.strip() for x in m.group(2).split(",")]
+    return clients
+
+
+def parse_stats(text):
+    """The driver's /proc/asound/DJMT1Audio/stats: ({key: value}, [onset lines])."""
+    kv, onsets = {}, []
+    for line in (text or "").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        if parts[0].endswith(".zero_onset"):
+            onsets.append(f"{parts[0].split('.')[0]} {parts[1]}")
+            continue
+        try:
+            kv[parts[0]] = int(parts[1])
+        except ValueError:
+            kv[parts[0]] = parts[1]
+    return kv, onsets
+
+
+def ring_stats(buf):
+    """Levels of one snapshot of the capture ring (S24_3LE, 6 channels)."""
+    n = len(buf) // FRAME
+    chans = []
+    for c in range(6):
+        vals = [int.from_bytes(buf[i * FRAME + 3 * c:i * FRAME + 3 * c + 3], "little", signed=True)
+                for i in range(n)]
+        mean = sum(vals) / n if n else 0
+        rms = math.sqrt(sum((v - mean) ** 2 for v in vals) / n) if n else 0
+        chans.append({"dbfs": dbfs(rms), "zeros": vals.count(0)})
+    zero = bytes(FRAME)
+    zf = sum(1 for i in range(n) if buf[i * FRAME:(i + 1) * FRAME] == zero)
+    return {"frames": n, "zero_frames": zf, "channels": chans}
+
+
+def throttled_text(value):
+    bits = {0: "under-voltage now", 1: "frequency capped now", 2: "throttled now",
+            3: "soft temperature limit now", 16: "under-voltage since boot",
+            17: "frequency capped since boot", 18: "throttled since boot",
+            19: "soft temperature limit since boot"}
+    return [t for b, t in bits.items() if value & (1 << b)]
+
+
+# --- the system ---------------------------------------------------------------
+
+class Proc:
+    def __init__(self, pid):
+        self.pid = pid
+        st = parse_proc_stat(read(f"/proc/{pid}/stat"))
+        if st is None:
+            raise ProcessLookupError(pid)
+        self.comm, self.state, self.ppid, self.start = st
+        self.cmdline = (read(f"/proc/{pid}/cmdline") or "").split("\0")[:-1]
+        try:
+            self.exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            self.exe = ""
+
+    def age(self):
+        up = float((read("/proc/uptime") or "0").split()[0])
+        return up - self.start / os.sysconf("SC_CLK_TCK")
+
+
+def processes():
+    out = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                out.append(Proc(int(d)))
+            except (ProcessLookupError, IndexError, ValueError):
+                pass
+    return out
+
+
+def is_supervisor(p):
+    return (len(p.cmdline) == 2 and p.cmdline[0].endswith("bash")
+            and p.cmdline[1].endswith("/.local/bin/mixxx-kiosk"))
+
+
+def card_index():
+    real = os.path.realpath(CARD_DIR)
+    m = re.search(r"card(\d+)$", real)
+    return int(m.group(1)) if m else None
+
+
+def pcm_status(card, d):
+    base = f"/proc/asound/card{card}/pcm0{d}/sub0"
+    st = parse_kv(read(base + "/status", ""))
+    st["hw_params"] = parse_kv(read(base + "/hw_params", ""))
+    return st
+
+
+def ring_snapshots(pid, card, count=3, gap=0.25):
+    """Read Mixxx's mmap'd capture buffer from its memory, COUNT times."""
+    dev = f"/dev/snd/pcmC{card}D0c"
+    maps = []
+    with open(f"/proc/{pid}/maps") as f:      # PermissionError -> the caller tries sudo
+        text = f.read()
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 6 and f[5] == dev:
+            a, b = (int(x, 16) for x in f[0].split("-"))
+            maps.append((int(f[2], 16), a, b))
+    if not maps:
+        return {"error": f"Mixxx has no mapping of {dev} (not mmap access?)"}
+    data = [m for m in maps if m[0] == 0] or sorted(maps, key=lambda m: m[1] - m[2])
+    _, a, b = data[0]
+    hp = parse_kv(read(f"/proc/asound/card{card}/pcm0c/sub0/hw_params", ""))
+    size = b - a
+    if hp.get("buffer_size", "").isdigit():
+        size = min(size, int(hp["buffer_size"]) * FRAME)
+    size -= size % FRAME
+    snaps = []
+    with open(f"/proc/{pid}/mem", "rb", 0) as mem:
+        for i in range(count):
+            if i:
+                time.sleep(gap)
+            mem.seek(a)
+            snaps.append(ring_stats(mem.read(size)))
+    return {"snapshots": snaps, "bytes": size}
+
+
+# --- the checks -----------------------------------------------------------------
+
+class Report:
+    def __init__(self, verbose=False):
+        self.items, self.verbose, self.extra = [], verbose, []
+
+    def add(self, status, name, detail, more=None):
+        self.items.append({"status": status, "name": name, "detail": detail, "more": more or []})
+
+    def worst(self):
+        order = {"ok": 0, "info": 0, "skip": 0, "warn": 1, "fail": 2}
+        return max([order[i["status"]] for i in self.items] or [0])
+
+    def summary(self):
+        w = self.worst()
+        bad = [i for i in self.items if i["status"] == ("fail" if w == 2 else "warn")]
+        counts = {s: len([i for i in self.items if i["status"] == s]) for s in ("ok", "warn", "fail")}
+        head = ["OK", "WARN", "FAIL"][w]
+        what = "; ".join(f"{i['name']}: {i['detail']}" for i in bad[:2])
+        tail = f"{counts['ok']} ok, {counts['warn']} warning(s), {counts['fail']} failed"
+        return f"dvs-health: {head}" + (f": {what}" if what else "") + f" ({tail})"
+
+
+def check_mixer(r):
+    found = []
+    for d in sorted(os.listdir("/sys/bus/usb/devices")) if os.path.isdir("/sys/bus/usb/devices") else []:
+        base = f"/sys/bus/usb/devices/{d}"
+        if (read(base + "/idVendor") or "").strip() == USB_VENDOR:
+            found.append((d, (read(base + "/product") or "?").strip(), (read(base + "/speed") or "?").strip(),
+                          (read(base + "/idProduct") or "?").strip()))
+    if not found:
+        r.add("fail", "mixer", "no Pioneer device on USB: is the DJM-T1 on and plugged into the Pi?")
+        return
+    d, prod, speed, pid = found[0]
+    r.add("ok" if speed == "480" else "warn", "mixer",
+          f"{prod} ({USB_VENDOR}:{pid}) on USB {d}, {speed} Mbit/s" + ("" if speed == "480" else
+                                                                        ": expected high speed (480)"))
+
+
+def check_driver(r):
+    base = f"/sys/module/{MODULE}"
+    if not os.path.isdir(base):
+        r.add("fail", "driver", f"{MODULE} is not loaded (sudo modprobe {MODULE}, or replug the mixer)")
+        return
+    loaded = (read(base + "/srcversion") or "?").strip()
+    modinfo = which("modinfo", "/usr/sbin/modinfo", "/sbin/modinfo")
+    rc, out = run([modinfo, "-F", "srcversion", MODULE]) if modinfo else (127, "")
+    installed = out.strip() if rc == 0 else None
+    params = {}
+    if os.path.isdir(base + "/parameters"):
+        for p in sorted(os.listdir(base + "/parameters")):
+            params[p] = (read(f"{base}/parameters/{p}") or "").strip()
+    more = [f"parameters: {' '.join(f'{k}={v}' for k, v in params.items())}"] if params else []
+    if installed and installed != loaded:
+        r.add("warn", "driver", f"{MODULE} {loaded} is running but {installed} is installed: reboot to load it", more)
+    else:
+        r.add("ok", "driver", f"{MODULE} loaded, srcversion {loaded}" + (" (the installed one)" if installed else ""),
+              more)
+
+
+def check_card(r):
+    card = card_index() if os.path.exists(CARD_DIR) else None
+    if card is None:
+        r.add("fail", "card", f"no {CARD_ID} sound card in /proc/asound: is the mixer plugged in?")
+        return None
+    extra = sorted(set(os.listdir(CARD_DIR)) - {"id", "pcm0c", "pcm0p"})
+    r.add("ok", "card", f"{CARD_ID} is card {card}" + (f"; driver files: {', '.join(extra)}" if extra else ""))
+    return card
+
+
+def check_streams(r, card, mixxx):
+    c, p = pcm_status(card, "c"), pcm_status(card, "p")
+    if not mixxx:
+        r.add("info", "streams", f"capture {c.get('state', '?')}, playback {p.get('state', '?')} (Mixxx is not running)")
+        return c
+    states = (c.get("state"), p.get("state"))
+    if states != ("RUNNING", "RUNNING"):
+        r.add("fail", "streams", f"capture {states[0]}, playback {states[1]}: Mixxx is running but the card is not"
+              " streaming both ways (restart Mixxx: mixxx-kiosk restart)")
+        return c
+    hw0 = [int(s.get("hw_ptr", "0") or 0) for s in (c, p)]
+    time.sleep(0.25)
+    hw1 = [int(pcm_status(card, d).get("hw_ptr", "0") or 0) for d in "cp"]
+    moved = [b - a for a, b in zip(hw0, hw1)]
+    owner = {c.get("owner_pid"), p.get("owner_pid")}
+    hp = c.get("hw_params", {})
+    more = [f"capture {hp.get('access', '?')}, period {hp.get('period_size', '?')}, buffer {hp.get('buffer_size', '?')}"
+            f" frames; hw_ptr moved {moved[0]} (capture) and {moved[1]} (playback) frames in 0.25 s"]
+    if min(moved) <= 0:
+        which_ = [n for n, m in zip(("capture", "playback"), moved) if m <= 0]
+        r.add("fail", "streams", f"RUNNING but {' and '.join(which_)} not moving: the stream has stalled"
+              " (restart Mixxx: mixxx-kiosk restart)", more)
+    else:
+        r.add("ok", "streams", f"capture and playback RUNNING for pid {'/'.join(sorted(o for o in owner if o))},"
+              " both moving", more)
+    return c
+
+
+def check_capture_audio(r, card, mixxx, use_sudo):
+    if not mixxx:
+        r.add("skip", "capture audio", "Mixxx is not running")
+        return
+    try:
+        res = ring_snapshots(mixxx.pid, card)
+    except PermissionError:
+        res = None
+        if use_sudo and os.geteuid() != 0:
+            rc, out = run(["sudo", "-n", sys.executable, os.path.abspath(__file__), "--ring-json",
+                           str(mixxx.pid), str(card)], timeout=20)
+            if rc == 0:
+                try:
+                    res = json.loads(out)
+                except ValueError:
+                    res = None
+        if res is None:
+            r.add("skip", "capture audio", "cannot read Mixxx's memory (needs root: run with sudo, or allow sudo -n)")
+            return
+    except OSError as e:
+        r.add("skip", "capture audio", f"cannot read Mixxx's capture buffer: {e}")
+        return
+    if "error" in res:
+        r.add("skip", "capture audio", res["error"])
+        return
+    snaps = res["snapshots"]
+    last = snaps[-1]["channels"]
+    levels = []
+    for deck, (a, b) in ((1, (0, 1)), (2, (2, 3))):
+        lv = max(last[a]["dbfs"], last[b]["dbfs"])
+        kind = ("timecode level" if lv > -35 else "low" if lv > -60 else "noise floor: no record playing")
+        levels.append(f"deck {deck} {last[a]['dbfs']:g}/{last[b]['dbfs']:g} dBFS ({kind})")
+    ms = 1000 * res["bytes"] / FRAME / 48000
+    more = [" ".join(f"{NAMES[i]} {ch['dbfs']:g}" for i, ch in enumerate(s["channels"])) for s in snaps]
+    if all(s["zero_frames"] == s["frames"] for s in snaps):
+        r.add("fail", "capture audio", f"every input exactly zero in {len(snaps)} reads of the last {ms:.0f} ms:"
+              " the mixer has stopped sending audio (the known mute). Restart Mixxx: mixxx-kiosk restart", more)
+    elif any(s["zero_frames"] for s in snaps):
+        z = sum(s["zero_frames"] for s in snaps)
+        r.add("warn", "capture audio", f"{z} all-zero frame(s) in the buffer: a mute starting or ending? "
+              + "; ".join(levels), more)
+    else:
+        r.add("ok", "capture audio", "; ".join(levels), more)
+
+
+def check_counters(r):
+    text = read(CARD_DIR + "/stats")
+    if text is None:
+        r.add("info", "driver counters", "none (this driver has no /proc/asound/DJMT1Audio/stats)")
+        return
+    kv, onsets = parse_stats(text)
+    more = [line for line in text.splitlines()] if r.verbose else onsets[-4:]
+    zr = kv.get("capture.zero_run", 0)
+    problems = []
+    for d in ("capture", "playback"):
+        for k in ("xruns", "resubmit_errors", "urb_errors"):
+            if kv.get(f"{d}.{k}", 0):
+                problems.append(f"{d} {k.replace('_', ' ')} {kv[f'{d}.{k}']}")
+    brief = (f"capture packets {kv.get('capture.packets', '?')}, zero packets {kv.get('capture.zero_packets', '?')},"
+             f" dropouts {kv.get('capture.zero_onsets', '?')}, restarts {kv.get('restarts', '?')}")
+    if isinstance(zr, int) and zr >= ZERO_ONSET_MS:
+        r.add("fail", "driver counters", f"capture has been all-zero for {zr} ms right now (the known mute); " + brief,
+              more)
+    elif kv.get("capture.zero_onsets", 0):
+        r.add("warn", "driver counters", f"{kv['capture.zero_onsets']} all-zero dropout(s) since the driver loaded; "
+              + brief, more)
+    elif problems:
+        r.add("warn", "driver counters", "; ".join(problems) + "; " + brief, more)
+    else:
+        r.add("ok", "driver counters", brief, more)
+
+
+def check_bridge(r, mixxx):
+    rc, out = run(["aconnect", "-l"])
+    clients = parse_aconnect(out)
+    br = next(((cid, c) for cid, c in clients.items() if c["name"] == BRIDGE_CLIENT), None)
+    rc2, show = run(["systemctl", "--user", "show", BRIDGE_SERVICE, "-p", "ActiveState", "-p", "NRestarts"],
+                    env=user_env())
+    svc = parse_kv(show.replace("=", ": ")) if rc2 == 0 else {}
+    svc_text = (f"service {svc.get('ActiveState', '?')}, {svc.get('NRestarts', '?')} restart(s)"
+                if svc else "service state unknown")
+    if rc == 127:
+        r.add("skip", "MIDI bridge", "aconnect is missing (alsa-utils)")
+        return
+    if br is None:
+        r.add("fail", "MIDI bridge", f"djm_midi's sequencer client '{BRIDGE_CLIENT}' is missing ({svc_text}):"
+              f" systemctl --user restart {BRIDGE_SERVICE} (the kiosk then restarts Mixxx)")
+        return
+    cid, c = br
+    subs = sorted({x for p in c["ports"].values() for x in p["to"]})
+    exe = ""
+    if c["pid"]:
+        try:
+            exe = os.readlink(f"/proc/{c['pid']}/exe")
+        except OSError:
+            pass
+    detail = f"djm_midi pid {c['pid']}, client {cid}, {svc_text}"
+    if exe.endswith(" (deleted)"):
+        r.add("warn", "MIDI bridge", detail + f": its binary was replaced after it started; restart it:"
+              f" systemctl --user restart {BRIDGE_SERVICE}")
+    elif mixxx and not subs:
+        r.add("warn", "MIDI bridge", detail + ": nothing reads its MIDI, so the mixer's controls do nothing"
+              " (restart Mixxx: mixxx-kiosk restart)")
+    else:
+        r.add("ok", "MIDI bridge", detail + (f", sending to {', '.join(subs)}" if subs else ""))
+
+
+def check_mixxx(r, procs):
+    mixxx = [p for p in procs if p.comm == "mixxx"]
+    sups = sorted((p for p in procs if is_supervisor(p)), key=lambda p: p.start)
+    sup = sups[0] if sups else None
+    frozen = sup is not None and sup.state == "T"
+    if frozen:
+        r.add("warn", "kiosk", f"the supervisor (pid {sup.pid}) is frozen (SIGSTOP): config mode or a dvs-golden"
+              f" recording is running; if nothing is, resume it: kill -CONT {sup.pid}")
+    if not mixxx:
+        r.add("warn" if frozen else "fail", "Mixxx", "not running" + (
+            "" if frozen else ": the kiosk may be restarting it; look again in 20 s" if sup else
+            ", and no kiosk supervisor either (the desktop is showing after repeated crashes?)"))
+        return None
+    m = sorted(mixxx, key=lambda p: p.state == "Z")[0]      # a live one before a zombie
+    if m.state == "Z":
+        r.add("warn" if frozen else "fail", "Mixxx", f"pid {m.pid} has exited (a zombie)")
+        return None
+    age = m.age()
+    parent = "the kiosk" if sup and m.ppid == sup.pid else f"parent pid {m.ppid}"
+    detail = f"pid {m.pid}, up {int(age // 60)} min {int(age % 60)} s, started by {parent}"
+    if m.exe.endswith(" (deleted)"):
+        r.add("warn", "Mixxx", detail + ": its program was updated after it started; mixxx-kiosk restart loads it")
+    else:
+        r.add("ok", "Mixxx", detail)
+    started = time.time() - age
+    stale = []
+    for what, paths in (("mapping", [os.path.join(CONTROLLERS, f) for f in
+                                     ("DJM-T1_Custom.midi.xml", "DJM-T1_Custom-scripts.js")]),
+                        ("skin", [os.path.join(dp, f) for dp, _, fs in os.walk(SKIN) for f in fs])):
+        # ctime: when the file was written here. deploy.sh untars the skin, which
+        # keeps each file's mtime from the computer it came from.
+        newest = max([os.stat(p).st_ctime for p in paths if os.path.exists(p)] or [0])
+        if newest > started + 5:
+            stale.append(what)
+    script = read(os.path.join(CONTROLLERS, "DJM-T1_Custom-scripts.js"), "")
+    if stale:
+        r.add("warn", "deployed files", f"the {' and the '.join(stale)} changed after Mixxx started, so Mixxx has not"
+              " loaded them: mixxx-kiosk restart")
+    elif "vcDebug" in script:
+        r.add("warn", "deployed files", "the vinyl-state logger (vcdebug.js) is still appended to the mapping;"
+              " pc/deploy.sh --mapping-only puts the clean script back")
+    else:
+        r.add("ok", "deployed files", "mapping and skin unchanged since Mixxx started")
+    return m
+
+
+def journal(args, n):
+    """The last N lines of a journalctl query, as the user first, then (for the
+    system journal) through sudo."""
+    for prefix in ([[]] if "--user" in args else [[], ["sudo", "-n"]]):
+        rc, out = run(prefix + ["journalctl", "--no-pager", "-q", "-o", "short-iso", "-n", str(n)] + args,
+                      env=user_env())
+        lines = [x for x in out.splitlines() if x.strip()]
+        if rc == 0 and lines:
+            return lines
+    return []
+
+
+def check_logs(r):
+    lines = journal(["--user", "-b", "-t", "mixxx-kiosk"], 400) or journal(["-b", "-t", "mixxx-kiosk"], 400)
+    crashes = [x for x in lines if "exited with status" in x or "keeps crashing" in x]
+    tail = lines[-(20 if r.verbose else 5):]
+    if not lines:
+        r.add("skip", "kiosk log", "no mixxx-kiosk lines readable in this boot's journal")
+    elif crashes:
+        r.add("warn", "kiosk log", f"Mixxx crashed {len(crashes)} time(s) this boot; last: {crashes[-1]}", tail)
+    else:
+        r.add("ok", "kiosk log", f"{len(lines)} line(s) this boot, no crashes; last: {lines[-1]}", tail)
+    k = [x for x in journal(["-k", "-b"], 2000) if re.search(r"djmt1|DJM-T1|DJMT1", x, re.I)]
+    if k:
+        r.add("info", "kernel log", f"{len(k)} driver line(s) this boot; last: {k[-1]}", k[-(20 if r.verbose else 5):])
+
+
+def check_power(r):
+    vc = which("vcgencmd", "/usr/bin/vcgencmd")
+    if not vc:
+        return
+    rc, out = run([vc, "get_throttled"])
+    m = re.search(r"throttled=(0x[0-9a-fA-F]+)", out)
+    if rc != 0 or not m:
+        return
+    val = int(m.group(1), 16)
+    _, temp = run([vc, "measure_temp"])
+    temp = temp.strip().replace("temp=", "")
+    if val:
+        r.add("warn", "power", f"{m.group(1)}: {', '.join(throttled_text(val))} ({temp})")
+    else:
+        r.add("ok", "power", f"no under-voltage or throttling since boot ({temp})")
+
+
+def versions():
+    v = {"kernel": os.uname().release}
+    rc, out = run(["dpkg-query", "-W", "-f", "${Package} ${Version}\\n", "mixxx-appliance", "djm-midi",
+                   "djmt1-audio*"])
+    for line in out.splitlines():
+        if " " in line and line.split(" ", 1)[1]:
+            k, val = line.split(" ", 1)
+            v[k] = val
+    v[f"{MODULE}_srcversion"] = (read(f"/sys/module/{MODULE}/srcversion") or "").strip() or None
+    return v
+
+
+def collect(verbose=False, use_sudo=True, logs=True):
+    r = Report(verbose)
+    procs = processes()
+    check_mixer(r)
+    check_driver(r)
+    card = check_card(r)
+    mixxx = check_mixxx(r, procs)
+    if card is not None:
+        check_streams(r, card, mixxx)
+        check_capture_audio(r, card, mixxx, use_sudo)
+        check_counters(r)
+    check_bridge(r, mixxx)
+    if logs:
+        check_logs(r)
+        check_power(r)
+    return r
+
+
+def print_report(r, out=None):
+    w = (out or sys.stdout).write
+    w(f"dvs-health {time.strftime('%Y-%m-%d %H:%M:%S')} on {socket.gethostname()}\n")
+    for i in r.items:
+        w(f"  {i['status'].upper():5s} {i['name']}: {i['detail']}\n")
+        for m in i["more"] if (r.verbose or i["status"] in ("warn", "fail")) else []:
+            w(f"          {m}\n")
+    if r.verbose:
+        w("  versions: " + ", ".join(f"{k} {v}" for k, v in versions().items() if v) + "\n")
+    w(r.summary() + "\n")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 epilog=__doc__.split("\n\n", 1)[1],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("-q", "--quiet", action="store_true", help="the summary line only")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--watch", type=float, metavar="SECONDS", help="repeat, one summary line each time")
+    ap.add_argument("--no-sudo", action="store_true", help="do not read Mixxx's memory through sudo -n")
+    ap.add_argument("--ring-json", nargs=2, metavar=("PID", "CARD"), help=argparse.SUPPRESS)
+    a = ap.parse_args(argv)
+    if a.ring_json:                      # the part run as root: read and summarise, nothing else
+        print(json.dumps(ring_snapshots(int(a.ring_json[0]), int(a.ring_json[1]))))
+        return 0
+    if a.watch:
+        last = None
+        try:
+            while True:
+                r = collect(use_sudo=not a.no_sudo, logs=False)
+                line = r.summary()
+                print(f"{time.strftime('%H:%M:%S')} {line}" + ("" if line != last else " (same)"), flush=True)
+                last = line
+                time.sleep(a.watch)
+        except KeyboardInterrupt:
+            return 0
+    r = collect(a.verbose, not a.no_sudo)
+    if a.json:
+        print(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "host": socket.gethostname(),
+                          "versions": versions(), "checks": r.items, "summary": r.summary(),
+                          "ok": r.worst() < 2}, indent=1))
+    elif a.quiet:
+        print(r.summary())
+    else:
+        print_report(r)
+    return 1 if r.worst() == 2 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

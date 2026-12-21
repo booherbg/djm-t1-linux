@@ -32,3 +32,8 @@ tools/__pycache__/
 # python bytecode
 __pycache__/
 *.pyc
+
+# DVS recordings (tests/README.md): commit the verdict JSON, never the recording
+tests/**/*.wav
+tests/**/*.raw
+tests/**/*.part
