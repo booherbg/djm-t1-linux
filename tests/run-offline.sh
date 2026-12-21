@@ -22,7 +22,7 @@ DJM_DIR=$(cd "$HERE/.." && pwd -P)
 export PYTHONDONTWRITEBYTECODE=1
 PY=${PYTHON:-python3}
 
-STEPS="studio harness mapping dvs pitools tcline bridge shell shellcheck skin patches"
+STEPS="studio harness mapping dvs pitools tcline bpm bridge shell shellcheck skin patches"
 
 describe() {
     case $1 in
@@ -32,6 +32,7 @@ describe() {
         dvs)        echo "DVS capture analyser, on synthetic captures" ;;
         pitools)    echo "dvs-health and dvs-golden, their parsers and kiosk handling" ;;
         tcline)     echo "tcline (timecode decoder) compiles cleanly" ;;
+        bpm)        echo "djmt1-bpm (tempo of a playing record), on synthetic drums, noise and timecode" ;;
         bridge)     echo "djm_midi (MIDI bridge) compiles cleanly" ;;
         shell)      echo "shell scripts parse (bash -n / sh -n)" ;;
         shellcheck) echo "shellcheck finds no errors" ;;
@@ -136,6 +137,11 @@ step_tcline() {
     "$TMP/tcline" >/dev/null 2>&1; [ $? = 2 ] || { echo "tcline without arguments should exit 2"; return 1; }
     if [ -s "$TMP/tcline.warn" ]; then echo "tcline.c compiles, with the warnings above"; return 1; fi
     echo "tcline.c compiles with -Wall -Wextra and no warnings"
+}
+
+step_bpm() {
+    have "${CC:-cc}" || { skip_because "needs a C compiler (${CC:-cc})"; return; }
+    cd "$HERE/bpm" && "$PY" -m unittest discover -s . -p 'test_*.py' 2>&1
 }
 
 step_bridge() {
