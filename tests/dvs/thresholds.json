@@ -1,0 +1,44 @@
+{
+ "_about": "Limits dvs_analyze.py judges a DJM-T1 capture by; README.md in this folder explains each check. Levels are dBFS (RMS unless a name says peak), pitch a ratio (1.0 = 33 1/3 at 0%). What the box measured on 2026-12-21, with both records playing Serato CV02: timecode -18.7 to -20.2 dBFS RMS (peaks -12 to -14), noise floor -78 to -82 dBFS with no record playing, DC under -86 dBFS, 10 ms of all-zero frames at the start of every recording, USB5/6 exactly zero throughout, and the decoder locked within 0.3 s with a position in every 10 ms block after that.",
+ "capture": {
+  "min_seconds": 2.0,
+  "startup_zero_ms_max": 50
+ },
+ "dropout": {
+  "_about": "A run of all-zero frames (every channel exactly 0) this long or longer, anywhere but the start, is the mixer's mid-stream mute and fails the capture.",
+  "min_ms": 1.0
+ },
+ "channel": {
+  "_about": "USB1-4. stuck_zero_ms: a run of exact zeros on one channel this long means it is dead (real noise is never exactly zero for long).",
+  "stuck_zero_ms": 1.0,
+  "dc_dbfs_max": -60,
+  "clipped_max": 0
+ },
+ "timecode": {
+  "level_min": -30,
+  "level_max": -10,
+  "balance_db_max": 3.0,
+  "valid_fraction_min": 0.95,
+  "lock_s_max": 1.0,
+  "dropout_ms_max": 50,
+  "jumps_max": 0,
+  "pitch_std_max": 0.005,
+  "_pitch": "pitch_tolerance warns, pitch_fail fails: how far the mean pitch may be from the one the sidecar expects (a sample-rate fault shows as about 8.8%).",
+  "pitch_tolerance": 0.01,
+  "pitch_fail": 0.03
+ },
+ "idle": {
+  "_about": "A deck with no record playing: its inputs should show the mixer's noise floor.",
+  "noise_min": -140,
+  "noise_max": -50
+ },
+ "baseline": {
+  "_about": "How far a capture may move from the baseline verdict before it warns (a fall in decode quality fails).",
+  "level_db": 2.0,
+  "noise_db": 6.0,
+  "valid_fraction_drop": 0.02,
+  "pitch_std_ratio": 2.0,
+  "lock_s": 0.5,
+  "startup_zero_ms": 20
+ }
+}
