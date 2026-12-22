@@ -12,15 +12,12 @@
 // Because the device's frame layout is exactly ALSA's S24_3LE 6-channel
 // interleaved, the URB payload is copied to/from the PCM ring with no conversion.
 //
-// STATUS: loaded on a Pi 5 (6.18, aarch64) against real hardware: capture,
-// playback and full duplex stream clean at 48 kHz (60 s soak, no xHCI errors).
-// Playback verified by ear: USB out 1/2 -> CH1 L/R, 3/4 -> CH2, 5/6 -> master
-// L/R (bypassing the channel faders), no clicks. Hot-unplug mid-duplex is clean
-// (-ENODEV to userspace, rebinds on replug, rmmod after). The card is
-// hw:DJMT1Audio. Capture of a Serato Control CD on CH1 arrives on USB in 1/2 as
-// a clean 1 kHz quadrature pair (90.0 deg, no dropouts over 10 s).
-// The userspace PipeWire driver in ../audio/ remains the proven path; this is
-// the upstream-track kernel tier.
+// STATUS: in use on a Pi 5 (6.18, aarch64) under Mixxx, for digital vinyl.
+// The card is hw:DJMT1Audio; USB out 1/2 -> CH1, 3/4 -> CH2, 5/6 -> master (past
+// the channel faders). Both endpoints are asynchronous: the mixer keeps its own
+// time, and playback has to follow it (implicit_fb, on by default). A driver that
+// does not is cut off after about 55 s: the mixer sends all-zero audio until the
+// streams are started again. See docs/audio-driver-design.md, Clocking.
 //
 // Stream health counters are in /proc/asound/DJMT1Audio/stats.
 //
@@ -103,16 +100,17 @@ MODULE_PARM_DESC(restart_gap_ms,
 		 "Idle time between stopping and restarting the streams, ms (max 5000, default 1500)");
 
 /*
- * Experiments, off by default. implicit_fb: size each playback packet by the
- * capture packets, as snd-usb-audio does for Pioneer's DJM mixers, so that
- * playback runs at the mixer's clock instead of at exactly 48 frames per USB
- * frame. Read at each playback start. set_rate: send the 48 kHz SET_CUR that
- * snd-usb-audio and Windows send, at each prepare with both directions idle.
+ * implicit_fb: size each playback packet by the capture packets, as snd-usb-audio
+ * does for Pioneer's DJM mixers, so that playback runs at the mixer's clock instead
+ * of at exactly 48 frames per USB frame. Off is only for showing what goes wrong
+ * without it. Read at each playback start. set_rate, an experiment: send the 48 kHz
+ * SET_CUR that snd-usb-audio and Windows send, at each prepare with both directions
+ * idle. It has not been needed.
  */
-static bool implicit_fb;
+static bool implicit_fb = true;
 module_param(implicit_fb, bool, 0644);
 MODULE_PARM_DESC(implicit_fb,
-		 "Size playback packets by the capture packets (experimental, default off)");
+		 "Follow the mixer's clock: size playback packets by the capture packets (default on)");
 
 static bool set_rate;
 module_param(set_rate, bool, 0644);

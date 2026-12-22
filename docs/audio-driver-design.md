@@ -46,6 +46,13 @@ stream's steady 864-byte/ms arrival is the master clock. Capture is driven purel
 IN completions. For playback we keep the OUT ring one to two transfers ahead and let
 the device drain it at its own rate; over/underruns are counted and surfaced.
 
+**What this note got right and the first kernel driver left out:** playback has to be paced by
+the IN completions. The driver sent exactly 48 frames a millisecond instead, which passes a 60 s
+soak and fails in use: the mixer's clock runs slightly fast of the computer's, its playback
+buffer runs short, and at 5 frames short the firmware mutes its USB audio, input included,
+until the streams are restarted. Fixed in December 2026; the measurements are in
+[kernel/README.md](../kernel/README.md#following-the-mixers-clock).
+
 ## Access & build
 
 - Device access: udev rule `08e4:015e MODE=0660 GROUP=audio` (installed; user is in

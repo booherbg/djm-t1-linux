@@ -191,34 +191,17 @@ for the next time DVS misbehaves:
   1.000 with no position means the wrong timecode type is set (side A for a
   side B record, say).
 
-## Open: DVS stopping on USB
+## Solved: DVS stopping on USB
 
-Seen on the appliance on 2026-12-18, not yet explained. With the selectors on
-USB, DVS worked after a fresh boot, but more than once a deck stopped following
-its record after a while. With the selectors on PHONO it has always worked
-(the channel then plays the timecode itself). What is known:
+Seen on the appliance on 2026-12-18: with the selectors on USB a deck would stop following its
+record after a while, and thru went silent with it; restarting Mixxx, the MIDI bridge or the Pi
+brought it back. PHONO always worked, because then the channel plays the timecode by itself.
 
-- At one failure the mixer was still sending clean timecode on both pairs
-  (recorded at the USB inputs while Mixxx was frozen on the decks), so that
-  time at least the routing had not been lost.
-- One record gave a perfect pitch but never a side A position. In absolute
-  mode that alone stops a deck after a moment; check the record's side.
-- Nothing else on the Pi writes to the mixer, and there were no USB errors or
-  resets in the kernel log.
+It was neither the routing nor Mixxx. The kernel driver did not follow the mixer's clock, and
+about 55 seconds into a session the mixer answered by sending silence on every USB input until
+the streams were started again: [kernel/README.md](../kernel/README.md#following-the-mixers-clock).
+Anything that restarted the streams looked like a fix. Solved on 2026-12-21.
 
-Suspects, in order: the mixer dropping the PHONO routing when an input selector
-moves (test: with DVS working, flip one selector to PHONO and back); the kernel
-driver's capture and playback streams, which start and stop independently and
-are never lined up, after Mixxx restarts its streams; Mixxx itself. If the
-first is it, `djm_midi` should re-send the routing rather than send it only at
-start.
-
-To catch it, [`tools/dvs-check/vcdebug.js`](../tools/dvs-check/vcdebug.js),
-appended to the mapping's script, logs each deck's vinyl state on every change (vinyl on, mode, status, play, the rate the record drives); the lines
-start with `VCDBG` in `~/.mixxx/mixxx.log`, which is complete only after Mixxx
-quits. A deck whose rate drops to 0 while its record plays lost the signal; one
-whose play turns off with the rate still there was stopped by Mixxx.
-
-Workaround meanwhile: restarting the MIDI bridge (`systemctl --user restart
-djm-midi-kernel`) sends the routing again and makes the kiosk restart Mixxx, so
-it clears both of the first two suspects. Rebooting does the same.
+To look again, `/proc/asound/DJMT1Audio/stats` records every such onset (`capture.zero_onset`),
+`tests/pi/dvs-health` reports it, and [`tools/dvs-check/`](../tools/dvs-check/) records what the
+mixer sends and runs a decoder over it.

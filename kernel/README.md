@@ -27,9 +27,9 @@ aarch64, gcc; zero compiler warnings). The card registers as **`hw:DJMT1Audio`**
 | Alongside the MIDI bridge | `djm_midi --no-audio` runs next to this module with Mixxx holding the card open: the full Mixxx mapping responds and its LEDs light, with audio streaming both ways. The bridge re-arms about 4 s after a re-enumeration. See [With the MIDI bridge](#with-the-midi-bridge). |
 | Installed via DKMS | builds with zero warnings; after a cold boot udev loads it from `updates/dkms` about 3 s in, with no `modules-load.d` entry, and Mixxx opens the card with no manual step. See [Install](#install). |
 
-Not yet done: running under Mixxx vinyl control. Whether the MIDI gate stays open
-with *no* PCM open on this card is untested; in practice Mixxx always has it open.
-`checkpatch.pl` has not been rerun since the hardware fixes.
+In use under Mixxx vinyl control since 21 December 2026: the longest single session so
+far ran over four hours without a dropout. Whether the MIDI gate stays open with *no* PCM
+open on this card is untested; in practice Mixxx always has it open.
 
 The capture tap is **before the channel trim**, so the trim does not change the
 timecode level.
@@ -176,21 +176,32 @@ move on. What to expect:
   them, it stops trying until audio comes back or the stream is started anew.
 - A prepare, hw_free or unplug that comes during the gap waits for it.
 
-## Experiments: playback clocking and the rate request
+## Following the mixer's clock
 
-Two switches, off by default, to test causes of the all-zero capture. Both
-can be set at run time in `/sys/module/djmt1_audio/parameters/` and take
-effect at the next stream start (Mixxx restart).
+Both endpoints are asynchronous: the mixer keeps its own time and expects the computer to
+follow. With `implicit_fb` (on by default since 0.2) each playback packet takes its size from
+the capture packets, as snd-usb-audio does for Pioneer's other DJM mixers. The mixer now and
+then sends 49 frames in a millisecond instead of 48, and gets 49 back.
 
-- `implicit_fb=1`: size each playback packet by the capture packets, as
-  snd-usb-audio does for Pioneer's other DJM mixers. The mixer clocks itself
-  and now and then sends 49 frames in a millisecond; without this, playback
-  always sends 48, so the mixer's playback buffer drifts by those frames.
-  With it on, `playback.frames_extra` follows `capture.frames_extra` (the
-  difference is `playback.fb_credit`, at most a few frames).
-- `set_rate=1`: at each prepare with both directions idle, send the 48 kHz
-  sample-rate request (UAC1 SET_CUR to EP 0x82) that snd-usb-audio and the
-  Windows driver send. `djm_midi` without `--no-audio` sends the same one.
+Without it playback is always 48 frames, the mixer's buffer runs short, and **when it is
+5 frames short the firmware mutes its USB audio**: every capture packet still arrives, on
+time and without an error, but all zeros, until the streams are started again. Measured on
+2026-12-21, sessions of about 100 s that nobody touched:
+
+| | Went silent |
+|---|---|
+| `implicit_fb=0` | 5 of 6, after 48 to 58 s, each at `frames_extra` 5 |
+| `implicit_fb=1` | 0 of 12 |
+
+It can be changed at run time in `/sys/module/djmt1_audio/parameters/` and takes effect at the
+next stream start. `playback.frames_extra` follows `capture.frames_extra` (the difference is
+`playback.fb_credit`, a few frames at most). About one session in eight also swings between
+47- and 49-frame packets for seconds at a time; the sum stays right, and the captured audio
+was checked to be intact.
+
+`set_rate=1` is an experiment: at each prepare with both directions idle, send the 48 kHz
+request (UAC1 SET_CUR to EP 0x82) that snd-usb-audio and the Windows driver send. It has not
+been needed.
 
 ## With the MIDI bridge
 
