@@ -25,7 +25,12 @@
 //   <deck> beat <seconds>    locked: a beat, at this time in the audio read
 //   <deck> hit <seconds>     listening: something struck, no tempo yet
 //
-// SIGUSR1 makes deck 1 forget its tempo and start again, SIGUSR2 deck 2.
+// With --key there is also each deck's musical key, when it changes and every
+// few seconds (djmt1_key.c):
+//
+//   <deck> key <camelot> <confidence> <cents>     1 key 8A 0.74 -12, or 1 key - 0.00 0
+//
+// SIGUSR1 makes deck 1 forget its tempo (and key) and start again, SIGUSR2 deck 2.
 //
 // How: each deck is mixed to mono, decimated to 12 kHz, and turned into an
 // onset curve at 200 frames a second (a log-spectral flux over 17 bands). The
@@ -88,6 +93,7 @@ struct config {
 	int bytes;              /* per sample: 2 or 3 */
 	int debug;
 	int beats;              /* print beat and hit lines */
+	int key;                /* print key lines (djmt1_key.c) */
 	double lead;            /* print them this many frames early */
 };
 
@@ -735,6 +741,8 @@ static void deck_second(struct deck *d, int number, const struct config *cfg)
 	putchar('\n');
 }
 
+#include "djmt1_key.c"
+
 static volatile sig_atomic_t start_again[2];
 
 static void on_signal(int sig)
@@ -755,14 +763,17 @@ static void usage(FILE *f)
 	      "  --hold S        seconds a tempo is kept with no beat to hear (default 30)\n"
 	      "  --beats         also print each beat (and, before there is a tempo, each hit)\n"
 	      "  --beat-lead MS  print a beat this long before it is heard (default 0)\n"
+	      "  --key           also print each deck's musical key: deck key camelot\n"
+	      "                  confidence cents (8A 0.74 -12), or - 0.00 0 for none\n"
 	      "  --debug         more fields on each line\n"
 	      "One line per deck per second of audio: deck state bpm confidence level.\n", f);
 }
 
 int main(int argc, char **argv)
 {
-	struct config cfg = { 75, 150, -60, 30, 6, 3, 0, 0, 0 };
+	struct config cfg = { 75, 150, -60, 30, 6, 3, 0, 0, 0, 0 };
 	static struct deck deck[2];
+	static struct key_deck keys[2];
 	static unsigned char buf[65536];
 	size_t have = 0, frame_bytes;
 	long in_second = 0;
@@ -776,6 +787,8 @@ int main(int argc, char **argv)
 			cfg.debug = 1;
 		} else if (!strcmp(a, "--beats")) {
 			cfg.beats = 1;
+		} else if (!strcmp(a, "--key")) {
+			cfg.key = 1;
 		} else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
 			usage(stdout);
 			return 0;
@@ -819,6 +832,8 @@ int main(int argc, char **argv)
 	frame_bytes = (size_t)cfg.channels * cfg.bytes;
 	floor_rms = pow(10, cfg.silence_db / 20);
 	tables_init();
+	if (cfg.key)
+		key_tables_init();
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	{
 		struct sigaction sa;
@@ -842,6 +857,7 @@ int main(int argc, char **argv)
 				deck_forget(&deck[i]);
 				deck[i].tc_run = 0;
 				deck[i].conf = 0;
+				key_forget(&keys[i]);
 			}
 		}
 
@@ -857,6 +873,8 @@ int main(int argc, char **argv)
 					deck_forget(&deck[i]);
 					deck[i].tc_run = 0;
 					printf("%d silent 0.00 0.00 -120.0\n", i + 1);
+					if (cfg.key)
+						key_second(&keys[i], i + 1, 1, 1, 0);
 				}
 			}
 			continue;
@@ -883,11 +901,18 @@ int main(int argc, char **argv)
 					r = (float)(int16_t)(q[2] | q[3] << 8) / 32768.0f;
 				}
 				deck_sample(&deck[i], i + 1, &cfg, l, r, floor_rms);
+				if (cfg.key)
+					key_sample(&keys[i], l, r);
 			}
 			if (++in_second == RATE) {
 				in_second = 0;
-				for (i = 0; i < ndecks; i++)
+				for (i = 0; i < ndecks; i++) {
 					deck_second(&deck[i], i + 1, &cfg);
+					if (cfg.key)
+						key_second(&keys[i], i + 1, deck[i].silent_run > 0,
+							   deck[i].silent_run >= 3 || deck[i].tc_run > 0,
+							   cfg.debug);
+				}
 				fflush(stdout);
 			}
 		}
