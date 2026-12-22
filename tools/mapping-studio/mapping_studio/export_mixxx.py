@@ -455,6 +455,7 @@ def build_script(profile, scripted, prefix, layer="base", hires=(),
     out.extend(jogs.generate(profile, prefix))
     out.extend(_hires_helper(hires, prefix))
     out.extend(_colour_helper(profile, prefix, layer))
+    out.extend(banks.generate_thru_guard(profile, prefix))
     out.extend(banks.generate(profile, prefix))
     out.extend(banks.generate_gangs(profile, prefix))
     out.extend(banks.generate_actions(profile, prefix))
@@ -524,6 +525,7 @@ def build_script(profile, scripted, prefix, layer="base", hires=(),
             out.append(f'    engine.setValue("{group}", "{key}", v);')
         elif binding.get("mode") == "relative" and target.get("relative_action") == "beatjump":
             size_key = target.get("size_key", "beatjump_size")
+            out.extend(banks.thru_guard(profile, prefix, f'"{group}"'))
             out.append("    // Each detent jumps by the deck's beatjump length, in the")
             out.append("    // direction turned; a fast turn reports several detents.")
             out.append("    var delta = (value < 64) ? value : value - 128;")

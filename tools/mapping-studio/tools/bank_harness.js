@@ -269,4 +269,51 @@ check("... and the late release does not reach the sampler",
 engine.setValue(SKIN, "pad_mode", 7);
 check("an unknown pad mode is ignored", DJMT1.secondMode === "sampler");
 
+// A deck on thru: whatever is pressed, the loaded track is left alone.
+if (DJMT1.onThru) {
+    engine.setValue(G, "track_loaded", 1);
+    engine.setValue(G, "passthrough", 1);
+    const everything = () => {
+        for (const mode of [0, 1, 2]) {
+            engine.setValue(SKIN, "pad_mode", mode);
+            for (let pad = 0; pad < A.samplerPads.length; pad++) {
+                DJMT1.hotcuePress(0, pad, 127);
+                DJMT1.hotcuePress(0, pad, 0);
+                DJMT1.hotcueClear(0, pad, 127);
+                if (mode > 0) {
+                    DJMT1.samplerPress(0, pad, 127);
+                    DJMT1.samplerPress(0, pad, 0);
+                    DJMT1.samplerEject(0, pad, 127);
+                }
+            }
+        }
+        engine.setValue(SKIN, "pad_mode", 0);
+        DJMT1.loopA(0, 0, 127, 0x90);
+        DJMT1.cueA(0, 0, 127, 0x90);
+        for (let i = 0; i < 5; i++) {
+            DJMT1.tapA(0, 0, 127, 0x90);
+            DJMT1.tapA(0, 0, 0, 0x90);
+        }
+        Object.keys(DJMT1).filter((f) => /auto_loop_a.*shift/i.test(f))
+            .forEach((f) => DJMT1[f](0, 0, 1, 0xB0, G));
+    };
+    const touched = () => writes.filter((w) => w[0] === G && w[1] !== "passthrough" && w[2] !== 0
+        && !/^(beatloop_size|beatjump_size)$/.test(w[1])).map((w) => w[1]);
+    writes.length = 0;
+    everything();
+    check("on thru, no button writes to the track (" + touched().join() + ")", touched().length === 0);
+    check("... and TAP starts the record's tempo again", wrote(SKIN, "wax_tap_1").length === 5);
+    engine.setValue(G, "passthrough", 0);
+    writes.length = 0;
+    everything();
+    for (const k of ["hotcue_1_activate", "hotcue_1_clear", "hotcue_1_cueloop", "cue_default", "bpm_tap", "beatloop_activate"]) {
+        check("... off thru, " + k + " works again", touched().includes(k));
+    }
+    check("... with TAP back on the track", wrote(SKIN, "wax_tap_1").length === 0);
+    writes.length = 0;
+    engine.setValue(G, "track_loaded", 0);
+    DJMT1.tapA(0, 0, 127, 0x90);
+    check("with no track, TAP is the record's too", wrote(SKIN, "wax_tap_1").length === 1 && wrote(G, "bpm_tap").length === 0);
+}
+
 console.log(checks + " checks passed");

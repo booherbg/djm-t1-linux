@@ -3,7 +3,7 @@
 //
 // Controller: DJM-T1_Custom
 // Layer:      base
-// Generated:  2026-11-06
+// Generated:  2026-12-21
 
 var DJMT1 = {};
 
@@ -107,6 +107,13 @@ DJMT1.applyStartup = function () {
             return;
         }
     }
+};
+
+// A deck on thru plays the record on it. The track still loaded is out of
+// sight, and Mixxx would go on setting its cues, loops and beatgrid: buttons
+// that would do so leave it alone until thru is off again.
+DJMT1.onThru = function (group) {
+    return engine.getValue(group, "passthrough") > 0;
 };
 
 // ---------------------------------------------------------------
@@ -291,6 +298,9 @@ DJMT1.hotcuePress = function (i, pad, value) {
         }
         return;
     }
+    if (DJMT1.onThru(d.group)) {
+        return;
+    }
     var n = DJMT1.bank[i] * d.perBank + pad + 1;
     DJMT1.hotcueHeld[i][pad] = n;
     engine.setValue(d.group, "hotcue_" + n + "_activate", 1);
@@ -301,6 +311,9 @@ DJMT1.hotcueClear = function (i, pad, value) {
         return;
     }
     var d = DJMT1.BANKS[i];
+    if (DJMT1.onThru(d.group)) {
+        return;
+    }
     var n = DJMT1.bank[i] * d.perBank + pad + 1;
     engine.setValue(d.group, "hotcue_" + n + "_clear", 1);
 };
@@ -515,6 +528,9 @@ DJMT1.cueLoopPress = function (i, pad, value) {
         return;
     }
     var d = DJMT1.BANKS[i];
+    if (DJMT1.onThru(d.group)) {
+        return;
+    }
     var n = DJMT1.bank[i] * d.perBank + pad + 1;
     var cue = "hotcue_" + n;
     // Mixxx's own cue loop: a loop of beatloop_size beats from the cue, left
@@ -542,6 +558,9 @@ DJMT1.rollPress = function (i, pad, value) {
             engine.setValue(d.group, "beatlooproll_" + held + "_activate", 0);
             DJMT1.paintBank(i);
         }
+        return;
+    }
+    if (DJMT1.onThru(d.group)) {
         return;
     }
     var size = DJMT1.ROLL_SETS[DJMT1.rollSet[i]][pad];
@@ -835,10 +854,49 @@ DJMT1.absoluteB = function (ch, ctrl, value) {
     engine.setValue("[Channel2]", "vinylcontrol_mode", 0);
 };
 
+DJMT1.cueA = function (ch, ctrl, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (down && DJMT1.onThru("[Channel1]")) {
+        return;
+    }
+    engine.setValue("[Channel1]", "cue_default", down ? 1 : 0);
+};
+
+DJMT1.tapA = function (ch, ctrl, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (down && (DJMT1.onThru("[Channel1]") || !engine.getValue("[Channel1]", "track_loaded"))) {
+        engine.setValue("[TerminalWide]", "wax_tap_1",
+            engine.getValue("[TerminalWide]", "wax_tap_1") > 0 ? 0 : 1);
+        return;
+    }
+    engine.setValue("[Channel1]", "bpm_tap", down ? 1 : 0);
+};
+
+DJMT1.cueB = function (ch, ctrl, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (down && DJMT1.onThru("[Channel2]")) {
+        return;
+    }
+    engine.setValue("[Channel2]", "cue_default", down ? 1 : 0);
+};
+
+DJMT1.tapB = function (ch, ctrl, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (down && (DJMT1.onThru("[Channel2]") || !engine.getValue("[Channel2]", "track_loaded"))) {
+        engine.setValue("[TerminalWide]", "wax_tap_2",
+            engine.getValue("[TerminalWide]", "wax_tap_2") > 0 ? 0 : 1);
+        return;
+    }
+    engine.setValue("[Channel2]", "bpm_tap", down ? 1 : 0);
+};
+
 // Loop on/off, where 'on' means here and not where it was last time.
 
 DJMT1.loopA = function (ch, ctrl, value) {
     if (value === 0) {
+        return;
+    }
+    if (DJMT1.onThru("[Channel1]")) {
         return;
     }
     if (engine.getValue("[Channel1]", "loop_enabled") > 0) {
@@ -853,6 +911,9 @@ DJMT1.loopA = function (ch, ctrl, value) {
 
 DJMT1.loopB = function (ch, ctrl, value) {
     if (value === 0) {
+        return;
+    }
+    if (DJMT1.onThru("[Channel2]")) {
         return;
     }
     if (engine.getValue("[Channel2]", "loop_enabled") > 0) {
@@ -1613,6 +1674,9 @@ DJMT1.auto_loop_a = function (channel, control, value, status, group) {
 
 // AUTO LOOP A
 DJMT1.auto_loop_a_shift = function (channel, control, value, status, group) {
+    if (DJMT1.onThru("[Channel1]")) {
+        return;
+    }
     // Each detent jumps by the deck's beatjump length, in the
     // direction turned; a fast turn reports several detents.
     var delta = (value < 64) ? value : value - 128;
@@ -1633,6 +1697,9 @@ DJMT1.auto_loop_a_sampler = function (channel, control, value, status, group) {
 
 // AUTO LOOP A
 DJMT1.auto_loop_a_sampler_shift = function (channel, control, value, status, group) {
+    if (DJMT1.onThru("[Channel1]")) {
+        return;
+    }
     // Each detent jumps by the deck's beatjump length, in the
     // direction turned; a fast turn reports several detents.
     var delta = (value < 64) ? value : value - 128;
@@ -1691,6 +1758,9 @@ DJMT1.auto_loop_b = function (channel, control, value, status, group) {
 
 // AUTO LOOP B
 DJMT1.auto_loop_b_shift = function (channel, control, value, status, group) {
+    if (DJMT1.onThru("[Channel2]")) {
+        return;
+    }
     // Each detent jumps by the deck's beatjump length, in the
     // direction turned; a fast turn reports several detents.
     var delta = (value < 64) ? value : value - 128;
@@ -1711,6 +1781,9 @@ DJMT1.auto_loop_b_sampler = function (channel, control, value, status, group) {
 
 // AUTO LOOP B
 DJMT1.auto_loop_b_sampler_shift = function (channel, control, value, status, group) {
+    if (DJMT1.onThru("[Channel2]")) {
+        return;
+    }
     // Each detent jumps by the deck's beatjump length, in the
     // direction turned; a fast turn reports several detents.
     var delta = (value < 64) ? value : value - 128;

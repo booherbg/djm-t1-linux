@@ -274,6 +274,7 @@ def generate(profile, prefix):
         "        }",
         "        return;",
         "    }",
+        *thru_guard(profile, prefix, "d.group"),
         f"    var n = {prefix}.bank[i] * d.perBank + pad + 1;",
         f"    {prefix}.hotcueHeld[i][pad] = n;",
         '    engine.setValue(d.group, "hotcue_" + n + "_activate", 1);',
@@ -284,6 +285,7 @@ def generate(profile, prefix):
         "        return;",
         "    }",
         f"    var d = {prefix}.BANKS[i];",
+        *thru_guard(profile, prefix, "d.group"),
         f"    var n = {prefix}.bank[i] * d.perBank + pad + 1;",
         '    engine.setValue(d.group, "hotcue_" + n + "_clear", 1);',
         "};",
@@ -388,7 +390,7 @@ def generate(profile, prefix):
         "",
     ]
 
-    out += _second_mode_js(prefix)
+    out += _second_mode_js(profile, prefix)
 
     # One thin named function per button, because a Mixxx <key> can only name a
     # function, never call one with arguments.
@@ -549,6 +551,7 @@ _SECOND_MODE_JS = """
         return;
     }
     var d = @P@.BANKS[i];
+@THRU@
     var n = @P@.bank[i] * d.perBank + pad + 1;
     var cue = "hotcue_" + n;
     // Mixxx's own cue loop: a loop of beatloop_size beats from the cue, left
@@ -578,6 +581,7 @@ _SECOND_MODE_JS = """
         }
         return;
     }
+@THRU@
     var size = @P@.ROLL_SETS[@P@.rollSet[i]][pad];
     if (size === undefined) {
         return;
@@ -636,9 +640,11 @@ _SECOND_MODE_JS = """
 """
 
 
-def _second_mode_js(prefix):
+def _second_mode_js(profile, prefix):
     """The SAMPLER-mode dispatch, and the cue loop and loop roll modes."""
-    return _SECOND_MODE_JS.replace("@P@", prefix).split("\n")[1:]
+    guard = "".join(line + "\n" for line in thru_guard(profile, prefix, "d.group"))
+    return (_SECOND_MODE_JS.replace("@THRU@\n", guard)
+            .replace("@P@", prefix).split("\n")[1:])
 
 
 def generate_gangs(profile, prefix):
@@ -701,6 +707,30 @@ def generate_gangs(profile, prefix):
     return out
 
 
+def thru_guard(profile, prefix, group):
+    """The lines that end a deck button's function while the deck is on thru, or
+    none if the profile does not ask for it (`thru_guard`). GROUP is JavaScript."""
+    if not profile.data.get("thru_guard"):
+        return []
+    return [f"    if ({prefix}.onThru({group})) {{",
+            "        return;",
+            "    }"]
+
+
+def generate_thru_guard(profile, prefix):
+    if not profile.data.get("thru_guard"):
+        return []
+    return [
+        "// A deck on thru plays the record on it. The track still loaded is out of",
+        "// sight, and Mixxx would go on setting its cues, loops and beatgrid: buttons",
+        "// that would do so leave it alone until thru is off again.",
+        f"{prefix}.onThru = function (group) {{",
+        '    return engine.getValue(group, "passthrough") > 0;',
+        "};",
+        "",
+    ]
+
+
 def generate_loops(profile, prefix):
     """A loop button that starts a new loop rather than recalling the old one.
 
@@ -722,6 +752,7 @@ def generate_loops(profile, prefix):
             "    if (value === 0) {",
             "        return;",
             "    }",
+            *thru_guard(profile, prefix, f'"{g}"'),
             f'    if (engine.getValue("{g}", "loop_enabled") > 0) {{',
             f'        engine.setValue("{g}", "reloop_toggle", 1);',
             "    } else {",
@@ -743,12 +774,31 @@ def generate_actions(profile, prefix):
     saying "pressed": `CloneFromDeck` takes the deck number to copy from, so a
     declarative binding would send it 127 and clone from a deck that does not
     exist.
+
+    With `momentary` the press and the release go through as they are, for a
+    button that is only here because of the thru guard. `on_thru` names a control
+    that a press flips instead while the deck is on thru or has no track.
     """
     actions = profile.data.get("actions") or []
     if not actions:
         return []
     out = ["// Buttons whose value means something other than 'pressed'.", ""]
     for a in actions:
+        if a.get("momentary"):
+            g, k = a["group"], a["key"]
+            out += [f"{prefix}.{a['id']} = function (ch, ctrl, value, status) {{",
+                    "    var down = value > 0 && (status & 0xF0) !== 0x80;"]
+            instead = a.get("on_thru")
+            if instead:
+                tg, tk = instead
+                out += [f'    if (down && ({prefix}.onThru("{g}") || !engine.getValue("{g}", "track_loaded"))) {{',
+                        f'        engine.setValue("{tg}", "{tk}",',
+                        f'            engine.getValue("{tg}", "{tk}") > 0 ? 0 : 1);',
+                        "        return;", "    }"]
+            else:
+                out += [f'    if (down && {prefix}.onThru("{g}")) {{', "        return;", "    }"]
+            out += [f'    engine.setValue("{g}", "{k}", down ? 1 : 0);', "};", ""]
+            continue
         out += [
             f"{prefix}.{a['id']} = function (ch, ctrl, value) {{",
             "    if (value === 0) {",
