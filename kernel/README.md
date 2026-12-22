@@ -68,14 +68,14 @@ kernel so an upgrade does not silently take the soundcard away:
 
 ```sh
 sudo apt install dkms            # plus the headers for your kernel
-sudo cp -r . /usr/src/djmt1_audio-0.1   # from this kernel/ directory
-sudo dkms install djmt1_audio/0.1
+sudo cp -r . /usr/src/djmt1_audio-0.2   # from this kernel/ directory
+sudo dkms install djmt1_audio/0.2
 ```
 
 Nothing else is needed. The module's USB alias matches only the mixer's
 interface 0, so udev loads it when the mixer appears, at boot or on a replug.
 Leave it out of `/etc/modules-load.d`. To remove it:
-`sudo dkms remove djmt1_audio/0.1 --all`.
+`sudo dkms remove djmt1_audio/0.2 --all`.
 
 The ALSA card *number* can differ between boots, because this module and
 `snd-usb-audio` probe the same device in no fixed order. Use `hw:DJMT1Audio`,
