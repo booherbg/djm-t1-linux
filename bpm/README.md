@@ -1,4 +1,4 @@
-# djmt1-bpm: the tempo of a record that is playing
+# djmt1-bpm: the tempo, and the key, of a record that is playing
 
 Mixxx knows the tempo of a file because it analysed the file beforehand. It
 knows nothing about an ordinary record on a deck switched to thru.
@@ -45,6 +45,8 @@ When no audio arrives at all for two seconds (nothing is capturing on device
 | `--format s24\|s16` | 3-byte or 2-byte little-endian samples, default `s24`. The rate is always 48 kHz. |
 | `--silence DB` | Below this a deck is silent, default -60. The mixer's idle inputs sit near -83. |
 | `--hold S` | How long a tempo is kept with no beat to hear, default 30. |
+| `--beats` | Also a line per beat (`1 beat 12.345`) and, before there is a tempo, per hit. |
+| `--key` | Also each deck's musical key. See [Key](#key) below. |
 | `--debug` | Adds the unconstrained estimate and its score, and the timecode measures, to each line. |
 
 ## Half or double
@@ -147,6 +149,133 @@ real control record are assumptions.
 
 Cost: 0.9 s of CPU for 181 s of six-channel audio with music on both decks on
 an Apple M-series core, 0.5% of it. A Pi 5 core should need 1 to 2%.
+
+## Key
+
+With `--key` there are further lines, when a deck's reading changes and every
+five seconds:
+
+```
+<deck> key <camelot> <confidence> <cents>
+1 key 8A 0.74 -12
+2 key - 0.00 0
+```
+
+| Field | |
+|---|---|
+| camelot | `1A` to `12A` (minor) and `1B` to `12B` (major), or `-`: no key it would stand behind |
+| confidence | 0 to 1: how well what was heard fits that key's pattern |
+| cents | where the record's notes sit against A = 440 Hz, about -50 to 50 |
+
+It is the key that sounds now, not the one on the sleeve. The pitch fader
+moves it, 6% to the semitone: an A minor record (8A) at +4% is 68 cents sharp,
+nearer B flat minor, and reads `3A -32`. Two records mix in key when their
+readings are the same or neighbours on the wheel, and best when their cents
+are close as well. Half way between two semitones either name is right; the
+one shown stays until the tuning is 65 cents from it.
+
+Without `--key` nothing is computed and the output is as before. A program
+that reads the lines must tell them apart by the second field: a key line has
+five fields, like the once-a-second line.
+
+### How it works
+
+In [djmt1_key.c](djmt1_key.c), which `djmt1_bpm.c` includes. Each deck is
+mixed to mono and decimated to 4 kHz. Four 1 s spectra a second are averaged,
+and the peaks from 65 to 1700 Hz that stand at least twice above the spectrum
+around them (notes, not drums or surface noise) are laid on one octave in
+steps of 5 cents, each counting by the root of its height. The seconds add
+up, older ones fading with a half-life of 90 s.
+
+- **Tuning**: where on the semitone the sum is densest. That gives `cents`,
+  and the twelve notes are read off at that tuning.
+- **Key**: the twelve notes are correlated with the pattern of each of the 24
+  keys. The patterns were measured through this same analysis on the tuning
+  tracks below; the ones in the literature (Krumhansl, Temperley, Sha'ath,
+  Faraldo) fit it worse, because a spectrum's overtones add to the fifth.
+- **Showing**: a key is shown when its fit is 0.85 or more for four seconds
+  running, on at least 12 s of notes; it stays while it leads with 0.80;
+  another key replaces it after leading for eight seconds; ten seconds of
+  neither gives `-`.
+- **The pitch fader**: each second the last 6 s are compared with everything
+  before, shifted by up to 180 cents either way. When a shift of 15 cents or
+  more fits clearly better than none, three seconds running, everything
+  before is moved by that much, and the key shown moves with it. A record
+  that changes key by itself is followed the same way.
+- **No key**: from silence and from a control record (the tempo code's own
+  judgement; three seconds of either also forget everything heard, as do
+  SIGUSR1 and SIGUSR2); from noise and drums, which have no peaks that agree
+  on a tuning or fit a key; and from a hum or one held note, whose overtones
+  alone would pass for a major chord: music has to change from second to
+  second, six times at least, before a key is shown.
+- **The next record with no gap** takes over as the old one fades from the
+  sum, in a minute or two. The tempo changing does not start the key again.
+
+### How well
+
+The 117 files of the tempo measurements, up to seven minutes of each from the
+start, against the key Mixxx's analyser gave the whole file. 59 were used to
+measure the patterns and set the thresholds, 58 kept back and run once at the
+end. A track's reading is the key shown for the longest.
+
+| | tuning (59) | held out (58) |
+|---|---|---|
+| the same key as Mixxx | 31 (53%) | 34 (59%) |
+| the same, relative, or a step along the wheel (would mix) | 39 (66%) | 43 (74%) |
+| of which relative major or minor / a fifth away | 3 / 5 | 4 / 5 |
+| parallel (A major for A minor) | 7 | 3 |
+| another key | 6 | 6 |
+| never showed a key | 7 | 6 |
+| seconds showing a key | 66% | 62% |
+| of those: Mixxx's key / would mix / would not | 60% / 75% / 25% | 64% / 82% / 18% |
+| time to the first reading: median, 90th percentile, longest | 49 s, 104 s, 241 s | 56 s, 107 s, 193 s |
+| changes of key in a track: mean; tracks with none | 0.42; 43 | 0.40; 42 |
+
+Always answering the most common key in Mixxx's list (A minor) would be right
+for 9 of the held-out 58 (16%) and would mix for 18 (31%).
+
+Mixxx's key is not the truth. It calls 136 of its 147 files minor, among them
+"Always Be My Baby" (E major), "September" (A major), "Love On Top" (C major)
+and "Peg" (G major). Essentia's key extractor (`edma` profile, whole file)
+was run as a third opinion: it agrees with Mixxx on 29 of the held-out 58 and
+with `djmt1-bpm` on 41. Of the 18 held-out tracks where a key was shown that
+is not Mixxx's, Essentia has the key shown here for 15, Mixxx's for 1 and a
+third key for 2. That is less independent than it looks: the patterns here
+were measured using Essentia's keys for the tuning tracks. On the 29 held-out
+tracks where Mixxx and Essentia agree, the reading is that key for 26, its
+relative for 1, and nothing for 2.
+
+So what fails: the first minute, where an intro of drums and a bass note is
+no key yet (most first readings take 30 to 100 s, and one track in ten never
+gets one in seven minutes); music whose third is ambiguous (blues, funk on a
+seventh chord), read major where a listener says minor or the reverse; and
+the dominant taken for the tonic, a step along the wheel, which still mixes.
+
+Degraded to resemble a record (noise at -50 dBFS, three clicks a second, 0.2%
+wow once per 1.8 s, 12 dB down), the held-out set gives the same key as Mixxx
+for 32 and one that mixes for 43, and the same reading as the clean file for
+51 of 58; 30 dB down with noise at -62: 32, 44 and 50; 6 dB up into clipping
+with noise at -45 and eight clicks a second: 32, 46 and 50.
+
+A pitch change two minutes in, on the held-out tracks showing a key by then
+(35 or 36 of 58): the reading moved to the same key transposed, within 30
+cents, for 32 at +4% and +8% and 33 at -4% and -8%, in a median of 7 s (90%
+within 8 s up, 15 s down; slowest 48 s); the other 3 each time did not
+follow within 90 s. Until it follows, the old key is still shown, 6 s in the
+median. On the unchanged files a pitch change was seen in 3 of 58: one is
+"Love On Top", which does go up a semitone four times, and two were shifts of
+25 cents and back.
+
+Ten minutes each of white noise from -58 to -30 dBFS with up to 100 clicks a
+second, run-out grooves at 33 and 45, brown noise, mains hum at 50 and 60 Hz
+with eight overtones from -55 to -35 dBFS (with and without surface noise),
+a 1 kHz tone, held notes with overtones, and the synthetic control record and
+drums of the tests never showed a key. Not tried: a real drum solo with tuned
+toms, a real control record, and the mixer itself with a real record.
+
+Cost, both decks, 181 s of six-channel audio on an Apple M5 core that was
+busy with other work: 1.47 s without `--key`, 1.75 s with (medians of six),
+so the key adds about 0.15% of that core to the tempo's 0.8%.
 
 The tests in `tests/bpm/` (`tests/run-offline.sh --only bpm`) use synthetic
 drums, noise and timecode, no recordings.
