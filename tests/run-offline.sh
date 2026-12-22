@@ -32,7 +32,7 @@ describe() {
         dvs)        echo "DVS capture analyser, on synthetic captures" ;;
         pitools)    echo "dvs-health and dvs-golden, their parsers and kiosk handling" ;;
         tcline)     echo "tcline (timecode decoder) compiles cleanly" ;;
-        bpm)        echo "djmt1-bpm (tempo of a playing record), on synthetic drums, noise and timecode" ;;
+        bpm)        echo "djmt1-bpm (tempo and key of a playing record), on synthetic drums, chords, noise and timecode" ;;
         bridge)     echo "djm_midi (MIDI bridge) compiles cleanly" ;;
         shell)      echo "shell scripts parse (bash -n / sh -n)" ;;
         shellcheck) echo "shellcheck finds no errors" ;;

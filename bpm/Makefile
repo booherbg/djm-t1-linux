@@ -4,7 +4,7 @@ PREFIX  ?= /usr/local
 
 all: djmt1-bpm
 
-djmt1-bpm: djmt1_bpm.c
+djmt1-bpm: djmt1_bpm.c djmt1_key.c
 	$(CC) -std=c11 $(CFLAGS) -o $@ $< -lm
 
 install: djmt1-bpm
