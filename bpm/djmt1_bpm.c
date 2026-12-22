@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: MIT
+//
+// djmt1-bpm: the tempo of whatever record is playing, from the DJM-T1's
+// capture stream.
+//
+//   arecord -D hw:DJMT1Audio,1 -c 6 -f S24_3LE -r 48000 -t raw | djmt1-bpm
+//
+// Reads raw interleaved 48 kHz audio on stdin. Deck 1 is channels 1-2, deck 2
+// channels 3-4; any further channels (5-6, the master) are ignored. Once a
+// second of audio, one line per deck:
+//
+//   <deck> <state> <bpm> <confidence> <level>
+//   1 locked 124.02 0.71 -17.4
+//
+// state   silent     level under --silence
+//         timecode   a control record's carrier: never given a tempo
+//         listening  audio, but no tempo it would stand behind
+//         locked     bpm is the tempo; held through breakdowns for --hold s
+// bpm     two decimals; 0.00 unless locked
+// confidence  0 to 1: how periodic the last seconds were at that tempo
+// level   RMS of the deck's two channels over the second, dB re full scale
+//
+// With --beats there are lines in between, as the beats go by:
+//
+//   <deck> beat <seconds>    locked: a beat, at this time in the audio read
+//   <deck> hit <seconds>     listening: something struck, no tempo yet
+//
+// SIGUSR1 makes deck 1 forget its tempo and start again, SIGUSR2 deck 2.
+//
+// How: each deck is mixed to mono, decimated to 12 kHz, and turned into an
+// onset curve at 200 frames a second (a log-spectral flux over 17 bands). The
+// tempo is the lag at which that curve's autocorrelation, summed over the
+// lag's multiples out to four seconds, is highest. That gives a tempo only up
+// to a factor of two, three halves and so on; the factor of two is settled by
+// --range, one octave wide by default (75:150), so that every tempo has exactly
+// one reading in it: a 174 BPM record reads 87.00. See README.md.
+//
+// C11 and libm, nothing else. Build: cc -O2 -o djmt1-bpm djmt1_bpm.c -lm
+
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define RATE 48000
+#define DECIM 4                 /* 48 kHz -> 12 kHz */
+#define FIR_TAPS 48
+#define FFT_N 512               /* 43 ms at 12 kHz */
+#define HOP 60                  /* 5 ms */
+#define FPS (RATE / DECIM / HOP) /* onset frames per second: 200 */
+#define NBANDS 17
+#define FLUX_LAG 2              /* frames between the spectra differenced */
+#define ODF_N 4096              /* onset curve kept, frames (a power of two) */
+#define WIN_LONG (16 * FPS)     /* longest stretch analysed */
+#define WIN_SHORT (5 * FPS)     /* the stretch that notices a pitch change */
+#define WIN_MIN (6 * FPS)       /* shortest stretch that may lock */
+#define LAG_MAX (4 * FPS)       /* autocorrelation lags, at most */
+#define TRACK_SPAN 0.08         /* locked: follow within this fraction */
+#define TONE_BIN_LO 11          /* a control record's carrier: 250 Hz... */
+#define TONE_BIN_HI 128         /* ...to 3 kHz (1 kHz at 33 rpm, 0% pitch) */
+#define ODF_FLOOR 0.02          /* least onset-curve variance worth analysing */
+
+/* Thresholds on the comb score (README.md says how they were set). */
+#define SCORE_LOCK 0.20         /* to lock */
+#define SCORE_HOLD 0.10         /* to keep following once locked */
+#define FIRST_GAIN 2.0          /* the score is at most this times the fit at one beat */
+#define SHIFT_GAIN 1.3          /* a pitch change: the last 5 s fit the new tempo */
+#define SHIFT_MARGIN 0.05       /* this much better than the old */
+
+/* Beats (--beats). */
+#define PHASE_WIN (6 * FPS)     /* the stretch a beat's place is read from */
+#define LOW_BANDS 5             /* up to 190 Hz: the kick says where the beat is */
+#define LOW_WEIGHT 2.0          /* against the whole curve, where hats count too */
+#define ONSET_LATE 2.2          /* frames from a drum hit to its peak in the curve */
+#define HIT_GAP (FPS * 3 / 20)  /* 150 ms between hits */
+
+struct config {
+	double bpm_lo, bpm_hi;
+	double silence_db;
+	int hold_s;
+	int channels;
+	int bytes;              /* per sample: 2 or 3 */
+	int debug;
+	int beats;              /* print beat and hit lines */
+	double lead;            /* print them this many frames early */
+};
+
+struct estimate {
+	double bpm;
+	double score;           /* mean autocorrelation at the beat's multiples */
+};
+
+struct deck {
+	/* 48 kHz -> 12 kHz */
+	float fir_hist[FIR_TAPS];
+	int fir_pos, fir_phase;
+	/* 12 kHz -> spectra */
+	float frame[FFT_N];
+	int frame_pos, hop_fill;
+	float feat[FLUX_LAG + 1][NBANDS];
+	int feat_pos;
+	float ref;              /* slow peak of the frame RMS: the level 0 dB means */
+	/* the onset curve */
+	float odf[ODF_N];
+	float low[ODF_N];       /* the same from the lowest bands only */
+	long odf_count;         /* frames written since the start */
+	long odf_from;          /* first frame of the present stretch of music */
+	/* this second */
+	double sum_l2, sum_r2, sum_lr;
+	int frames, tonal;
+	/* decisions */
+	int silent_run, tc_run;
+	int locked;
+	double bpm, conf;
+	int hold;               /* seconds the lock has gone without support */
+	long anchor;            /* locked: analyse from this frame on */
+	double cand[3];         /* the last free estimates, newest first */
+	double cand_score[3];
+	int shift_run, alt_run;
+	double alt_bpm;
+	/* beats: positions are frames of the onset curve, where a hit peaks */
+	int phased;
+	double next_beat, told_beat;
+	double jump;            /* a different place seen last time, frames away */
+	int jump_run;
+	int listening;          /* the last second was music without a tempo */
+	double odf_mean;
+	long last_hit;
+};
+
+static float fir[FIR_TAPS];
+static float hann[FFT_N];
+static float tw_re[FFT_N / 2], tw_im[FFT_N / 2];
+static int bitrev[FFT_N];
+static const int band_edge[NBANDS + 1] = {
+	1, 2, 3, 4, 6, 8, 11, 15, 20, 27, 36, 48, 64, 85, 113, 150, 200, 256
+};
+
+static void tables_init(void)
+{
+	const double pi = acos(-1.0);
+	const double fc = 5000.0 / RATE;   /* cutoff, cycles per sample */
+	double sum = 0;
+	int i, j, bits = 0;
+
+	for (i = 0; i < FIR_TAPS; i++) {
+		double t = i - (FIR_TAPS - 1) / 2.0;
+		double s = t == 0 ? 2 * fc : sin(2 * pi * fc * t) / (pi * t);
+		double w = 0.54 - 0.46 * cos(2 * pi * i / (FIR_TAPS - 1));
+
+		fir[i] = (float)(s * w);
+		sum += s * w;
+	}
+	for (i = 0; i < FIR_TAPS; i++)
+		fir[i] /= (float)sum;
+	for (i = 0; i < FFT_N; i++)
+		hann[i] = (float)(0.5 - 0.5 * cos(2 * pi * i / FFT_N));
+	for (i = 0; i < FFT_N / 2; i++) {
+		tw_re[i] = (float)cos(2 * pi * i / FFT_N);
+		tw_im[i] = (float)-sin(2 * pi * i / FFT_N);
+	}
+	while ((1 << bits) < FFT_N)
+		bits++;
+	for (i = 0; i < FFT_N; i++) {
+		int r = 0;
+
+		for (j = 0; j < bits; j++)
+			if (i & (1 << j))
+				r |= 1 << (bits - 1 - j);
+		bitrev[i] = r;
+	}
+}
+
+/* In-place radix-2 FFT of FFT_N complex points. */
+static void fft(float *re, float *im)
+{
+	int len, i, j;
+
+	for (i = 0; i < FFT_N; i++) {
+		j = bitrev[i];
+		if (j > i) {
+			float t = re[i]; re[i] = re[j]; re[j] = t;
+			t = im[i]; im[i] = im[j]; im[j] = t;
+		}
+	}
+	for (len = 2; len <= FFT_N; len <<= 1) {
+		int half = len / 2, step = FFT_N / len;
+
+		for (i = 0; i < FFT_N; i += len) {
+			for (j = 0; j < half; j++) {
+				float wr = tw_re[j * step], wi = tw_im[j * step];
+				float xr = re[i + j + half] * wr - im[i + j + half] * wi;
+				float xi = re[i + j + half] * wi + im[i + j + half] * wr;
+
+				re[i + j + half] = re[i + j] - xr;
+				im[i + j + half] = im[i + j] - xi;
+				re[i + j] += xr;
+				im[i + j] += xi;
+			}
+		}
+	}
+}
+
+/* One frame on: is it time for the next beat, or was something struck? */
+static void deck_beats(struct deck *d, int number, const struct config *cfg, double flux)
+{
+	double at = d->odf_count - 1;           /* the frame just added */
+
+	if (d->locked && d->phased) {
+		double due = d->next_beat - ONSET_LATE;
+
+		if (at >= due - cfg->lead) {
+			printf("%d beat %.3f\n", number, due / FPS);
+			d->told_beat = d->next_beat;
+			d->next_beat += 60.0 * FPS / d->bpm;
+		}
+	} else if (d->listening && !d->locked && flux > 3 * d->odf_mean + 0.5 &&
+		   d->odf_count - d->last_hit > HIT_GAP) {
+		printf("%d hit %.3f\n", number, (at - ONSET_LATE) / FPS);
+		d->last_hit = d->odf_count;
+	}
+	d->odf_mean += (flux - d->odf_mean) / FPS;
+}
+
+/*
+ * One 43 ms spectrum, every 5 ms: add a point to the onset curve, and note
+ * whether the frame was a single tone (a control record's carrier).
+ */
+static void deck_frame(struct deck *d, int number, const struct config *cfg, double floor_rms)
+{
+	static float re[FFT_N], im[FFT_N];
+	float power[FFT_N / 2];
+	float *now, *then;
+	double total = 0, peak = 0, near = 0, flux = 0, low = 0, rms;
+	int i, b, k, kpeak = 0;
+
+	for (i = 0; i < FFT_N; i++) {
+		re[i] = d->frame[(d->frame_pos + i) % FFT_N] * hann[i];
+		im[i] = 0;
+	}
+	fft(re, im);
+	for (k = 1; k < FFT_N / 2; k++) {
+		power[k] = re[k] * re[k] + im[k] * im[k];
+		total += power[k];
+		if (power[k] > peak) {
+			peak = power[k];
+			kpeak = k;
+		}
+	}
+	/* Mean square of the frame, by Parseval (0.375 is the Hann window's). */
+	rms = sqrt(2 * total / ((double)FFT_N * FFT_N * 0.375));
+
+	/* A lone tone has all its power in the window's main lobe. */
+	for (k = kpeak - 2; k <= kpeak + 2; k++)
+		if (k >= 1 && k < FFT_N / 2)
+			near += power[k];
+	d->frames++;
+	if (total > 0 && near > 0.85 * total && kpeak >= TONE_BIN_LO && kpeak <= TONE_BIN_HI)
+		d->tonal++;
+
+	/*
+	 * Band amplitudes against the recent peak level, so that a quiet
+	 * pressing and a loud one give the same curve, then compressed: an
+	 * onset is a rise in a band's log amplitude. The floor keeps the
+	 * noise of an idle input from being scaled up into onsets.
+	 */
+	d->ref *= 0.9995f;      /* falls by half in 7 s */
+	if (rms > d->ref)
+		d->ref = (float)rms;
+	if (d->ref < floor_rms)
+		d->ref = (float)floor_rms;
+	now = d->feat[d->feat_pos];
+	then = d->feat[(d->feat_pos + 1) % (FLUX_LAG + 1)];
+	for (b = 0; b < NBANDS; b++) {
+		double e = 0;
+
+		for (k = band_edge[b]; k < band_edge[b + 1]; k++)
+			e += power[k];
+		e = sqrt(2 * e / ((double)FFT_N * FFT_N * 0.375));
+		now[b] = (float)log1p(100.0 * e / d->ref);
+		if (now[b] > then[b]) {
+			flux += now[b] - then[b];
+			if (b < LOW_BANDS)
+				low += now[b] - then[b];
+		}
+	}
+	d->feat_pos = (d->feat_pos + 1) % (FLUX_LAG + 1);
+	d->low[d->odf_count & (ODF_N - 1)] = (float)low;
+	d->odf[d->odf_count++ & (ODF_N - 1)] = (float)flux;
+	if (cfg->beats)
+		deck_beats(d, number, cfg, flux);
+}
+
+static void deck_sample(struct deck *d, int number, const struct config *cfg,
+			float l, float r, double floor_rms)
+{
+	d->sum_l2 += (double)l * l;
+	d->sum_r2 += (double)r * r;
+	d->sum_lr += (double)l * r;
+
+	d->fir_hist[d->fir_pos] = 0.5f * (l + r);
+	d->fir_pos = (d->fir_pos + 1) % FIR_TAPS;
+	if (++d->fir_phase < DECIM)
+		return;
+	d->fir_phase = 0;
+	{
+		float acc = 0;
+		int i, p = d->fir_pos;
+
+		for (i = 0; i < FIR_TAPS; i++) {
+			acc += fir[i] * d->fir_hist[p];
+			if (++p == FIR_TAPS)
+				p = 0;
+		}
+		d->frame[d->frame_pos] = acc;
+		d->frame_pos = (d->frame_pos + 1) % FFT_N;
+	}
+	if (++d->hop_fill < HOP)
+		return;
+	d->hop_fill = 0;
+	deck_frame(d, number, cfg, floor_rms);
+}
+
+/*
+ * Normalised autocorrelation of the last n frames of the onset curve, lags 0
+ * to lmax, in r[]. The curve first loses its local average (0.8 s) and what
+ * is left below zero, which leaves the onsets and drops the slow swell of a
+ * build-up. Returns 0 if the stretch has no onsets to speak of (a held chord:
+ * music measures 0.06 and up), where the normalised figure would be noise.
+ */
+static int odf_autocorr(const struct deck *d, int n, int lmax, float *r)
+{
+	static float x[WIN_LONG], y[WIN_LONG];
+	static double cum[WIN_LONG + 1];
+	const int half = 2 * FPS / 5;
+	double mean = 0, r0 = 0;
+	int i, l;
+
+	for (i = 0; i < n; i++)
+		x[i] = d->odf[(d->odf_count - n + i) & (ODF_N - 1)];
+	cum[0] = 0;
+	for (i = 0; i < n; i++)
+		cum[i + 1] = cum[i] + x[i];
+	for (i = 0; i < n; i++) {
+		int a = i - half < 0 ? 0 : i - half;
+		int b = i + half + 1 > n ? n : i + half + 1;
+		double v = x[i] - (cum[b] - cum[a]) / (b - a);
+
+		y[i] = v > 0 ? (float)v : 0;
+		mean += y[i];
+	}
+	mean /= n;
+	for (i = 0; i < n; i++) {
+		y[i] -= (float)mean;
+		r0 += (double)y[i] * y[i];
+	}
+	r0 /= n;
+	if (r0 < ODF_FLOOR)
+		return 0;
+	r[0] = 1;
+	for (l = 1; l <= lmax; l++) {
+		double acc = 0;
+
+		for (i = 0; i + l < n; i++)
+			acc += y[i] * y[i + l];
+		r[l] = (float)(acc / (n - l) / r0);
+	}
+	return 1;
+}
+
+/* r at a fractional lag: Catmull-Rom through the four lags around it. */
+static double lag_value(const float *r, int lmax, double lag)
+{
+	int i = (int)lag;
+	double t = lag - i;
+	double p0, p1, p2, p3;
+
+	if (i < 1 || i + 2 > lmax)
+		return 0;
+	p0 = r[i - 1]; p1 = r[i]; p2 = r[i + 1]; p3 = r[i + 2];
+	return p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 +
+					      t * (3 * (p1 - p2) + p3 - p0)));
+}
+
+/*
+ * How well a beat of this length fits: the autocorrelation at one, two,
+ * three... beats, averaged, the far lags fading out so that the count of
+ * multiples does not jump as the beat length changes.
+ */
+static double comb(const float *r, int lmax, double bpm)
+{
+	double period = 60.0 * FPS / bpm, sum = 0, wsum = 0, lag;
+	const double fade = 0.6 * lmax;
+
+	for (lag = period; lag < lmax - 2; lag += period) {
+		double w = lag < fade ? 1 : 0.5 + 0.5 * cos(acos(-1.0) * (lag - fade) / (lmax - fade));
+
+
+		sum += w * lag_value(r, lmax, lag);
+		wsum += w;
+	}
+	return wsum > 0 ? sum / wsum : 0;
+}
+
+/*
+ * The best-fitting tempo between lo and hi. Its score is cut down if the curve
+ * does not repeat at the beat itself, only at some multiple: that is not a
+ * beat but, say, a click once per turn in a run-out groove (1.8 s, which
+ * would otherwise read 100.00).
+ */
+static struct estimate comb_search(const float *r, int lmax, double lo, double hi)
+{
+	struct estimate e = { 0, -1 };
+	double bpm, s, from, to, first;
+
+	for (bpm = lo; bpm < hi; bpm += 0.2) {
+		s = comb(r, lmax, bpm);
+		if (s > e.score) {
+			e.score = s;
+			e.bpm = bpm;
+		}
+	}
+	from = e.bpm - 0.2 < lo ? lo : e.bpm - 0.2;
+	to = e.bpm + 0.2 > hi ? hi : e.bpm + 0.2;
+	for (bpm = from; bpm <= to; bpm += 0.01) {
+		s = comb(r, lmax, bpm);
+		if (s > e.score) {
+			e.score = s;
+			e.bpm = bpm;
+		}
+	}
+	first = FIRST_GAIN * lag_value(r, lmax, 60.0 * FPS / e.bpm);
+	if (first < e.score)
+		e.score = first > 0 ? first : 0;
+	return e;
+}
+
+static void deck_forget(struct deck *d)
+{
+	d->locked = 0;
+	d->hold = 0;
+	d->shift_run = d->alt_run = 0;
+	d->cand[0] = d->cand[1] = d->cand[2] = 0;
+	d->odf_from = d->odf_count;
+	d->phased = 0;
+	d->jump_run = 0;
+}
+
+/*
+ * Where in the beat the hits fall: lay the last seconds over themselves one beat
+ * at a time, recent beats counting most, and take the place where the most lands.
+ * The lowest bands count extra, or the hats between the beats would win at times.
+ * Returns the last beat's position, in frames, or -1.
+ */
+static double beat_place(const struct deck *d)
+{
+	static float y[PHASE_WIN];
+	const int half = 2 * FPS / 5;
+	double period = 60.0 * FPS / d->bpm, best = 0, at = -1, prev = 0, cur = 0, next;
+	long have = d->odf_count - d->odf_from;
+	int n = have < PHASE_WIN ? (int)have : PHASE_WIN, i, b, p, steps = (int)ceil(period);
+
+	if (n < 3 * period)
+		return -1;
+	for (i = 0; i < n; i++) {
+		long f = d->odf_count - n + i;
+
+		y[i] = (float)(d->odf[f & (ODF_N - 1)] + LOW_WEIGHT * d->low[f & (ODF_N - 1)]);
+	}
+	{
+		static double cum[PHASE_WIN + 1];
+
+		for (cum[0] = 0, i = 0; i < n; i++)
+			cum[i + 1] = cum[i] + y[i];
+		for (i = 0; i < n; i++) {
+			int a = i < half ? 0 : i - half, e = i + half + 1 > n ? n : i + half + 1;
+			double v = y[i] - (cum[e] - cum[a]) / (e - a);
+
+			y[i] = v > 0 ? (float)v : 0;
+		}
+	}
+	/* p frames before the newest; one step past either end, to interpolate */
+	for (p = -1; p <= steps; p++) {
+		double w = 1;
+
+		next = 0;
+		for (b = 0; ; b++, w *= 0.9) {
+			double t = n - 2 - (p + 1) - b * period;
+			int k = (int)floor(t);
+
+			if (k < 1)
+				break;
+			if (k + 1 < n)
+				next += w * (y[k] + (t - k) * (y[k + 1] - y[k]));
+		}
+		if (p >= 1 && cur > best && cur >= prev && cur >= next) {
+			double curve = prev - 2 * cur + next;
+
+			best = cur;
+			at = p + (curve < 0 ? 0.5 * (prev - next) / curve : 0);
+		}
+		prev = cur;
+		cur = next;
+	}
+	return at < 0 ? -1 : d->odf_count - 2 - at;
+}
+
+/* Once a second while the beat can be heard: keep next_beat on it. */
+static void beat_follow(struct deck *d, const struct config *cfg)
+{
+	double period = 60.0 * FPS / d->bpm, place = beat_place(d), off;
+
+	if (place < 0)
+		return;
+	if (!d->phased) {
+		d->next_beat = place;
+		d->phased = 1;
+		d->jump_run = 0;
+	} else {
+		off = fmod(place - d->next_beat, period);
+		if (off > period / 2)
+			off -= period;
+		if (off < -period / 2)
+			off += period;
+		if (fabs(off) < 0.12 * period) {
+			d->next_beat += 0.5 * off;
+			d->jump_run = 0;
+		} else if (d->jump_run && fabs(off - d->jump) < 0.08 * period) {
+			/* Somewhere else, three seconds running: that is the beat. */
+			if (++d->jump_run >= 3) {
+				d->next_beat += off;
+				d->jump_run = 0;
+			}
+		} else {
+			d->jump = off;
+			d->jump_run = 1;
+		}
+	}
+	/* On to the next one: not the beat just told, nor one long past. */
+	while (d->next_beat < d->told_beat + 0.6 * period ||
+	       d->next_beat - ONSET_LATE - cfg->lead < d->odf_count - 0.2 * period)
+		d->next_beat += period;
+}
+
+static double score_conf(double score)
+{
+	double c = (score - 0.05) / 0.45;
+
+	return c < 0 ? 0 : c > 1 ? 1 : c;
+}
+
+static int close_to(double a, double b, double tol)
+{
+	return a > 0 && b > 0 && fabs(a - b) <= tol * b;
+}
+
+/* A second of music has arrived: lock, follow, hold or give up. */
+static void deck_track(struct deck *d, const struct config *cfg)
+{
+	static float r[LAG_MAX + 1], rs[LAG_MAX + 1];
+	struct estimate free_e, trk, sh;
+	double now = 0;         /* how well the last five seconds fit the tempo held */
+	long have = d->odf_count - d->odf_from;
+	int n, lmax;
+
+	n = have > WIN_LONG ? WIN_LONG : (int)have;
+	if (n < WIN_SHORT) {
+		d->conf = 0;
+		return;
+	}
+	lmax = n / 2 > LAG_MAX ? LAG_MAX : n / 2;
+	if (!odf_autocorr(d, n, lmax, r)) {
+		free_e.bpm = 0;
+		free_e.score = 0;
+	} else {
+		free_e = comb_search(r, lmax, cfg->bpm_lo, cfg->bpm_hi);
+	}
+	d->cand[2] = d->cand[1]; d->cand_score[2] = d->cand_score[1];
+	d->cand[1] = d->cand[0]; d->cand_score[1] = d->cand_score[0];
+	d->cand[0] = free_e.bpm; d->cand_score[0] = free_e.score;
+
+	if (!d->locked) {
+		d->conf = score_conf(free_e.score);
+		if (n >= WIN_MIN && free_e.score >= SCORE_LOCK &&
+		    d->cand_score[1] >= SCORE_LOCK && d->cand_score[2] >= SCORE_LOCK &&
+		    close_to(d->cand[1], free_e.bpm, 0.01) &&
+		    close_to(d->cand[2], free_e.bpm, 0.01)) {
+			d->locked = 1;
+			d->bpm = free_e.bpm;
+			d->hold = 0;
+			d->anchor = d->odf_from;
+			d->shift_run = d->alt_run = 0;
+		}
+		return;
+	}
+
+	/* Locked. The tempo near the lock, over everything since the anchor... */
+	{
+		long since = d->odf_count - d->anchor;
+		int nt = since > n ? n : (int)since;
+		int lt = nt / 2 > LAG_MAX ? LAG_MAX : nt / 2;
+		double lo = d->bpm * (1 - TRACK_SPAN), hi = d->bpm * (1 + TRACK_SPAN);
+
+		trk.bpm = d->bpm;
+		trk.score = 0;
+		if (nt == n && free_e.bpm > 0)
+			trk = comb_search(r, lmax, lo, hi);
+		else if (nt >= WIN_SHORT && odf_autocorr(d, nt, lt, rs))
+			trk = comb_search(rs, lt, lo, hi);
+
+		/* ...and over the last five seconds alone, to catch the pitch fader. */
+		sh.bpm = 0;
+		sh.score = 0;
+		if (odf_autocorr(d, WIN_SHORT, WIN_SHORT / 2, rs))
+			sh = comb_search(rs, WIN_SHORT / 2, lo, hi);
+		if (nt > WIN_SHORT && sh.score >= SCORE_LOCK &&
+		    !close_to(sh.bpm, trk.bpm, 0.007) &&
+		    sh.score > SHIFT_GAIN * comb(rs, WIN_SHORT / 2, trk.bpm) + SHIFT_MARGIN) {
+			if (++d->shift_run >= 2) {
+				d->anchor = d->odf_count - WIN_SHORT;
+				trk = sh;
+				d->shift_run = 0;
+			}
+		} else {
+			d->shift_run = 0;
+		}
+		if (sh.bpm > 0)
+			now = comb(rs, WIN_SHORT / 2, trk.bpm);
+	}
+
+	/*
+	 * Follow only while the beat is still there: in a breakdown the long
+	 * stretch goes on fitting for many seconds on what came before.
+	 */
+	if (trk.score >= SCORE_HOLD && now >= SCORE_HOLD) {
+		/* Small moves are eased, so the last digits do not dance. */
+		if (close_to(trk.bpm, d->bpm, 0.004))
+			d->bpm += 0.5 * (trk.bpm - d->bpm);
+		else
+			d->bpm = trk.bpm;
+		d->conf = score_conf(now < trk.score ? now : trk.score);
+		d->hold = 0;
+	} else {
+		d->conf *= 0.9;
+		if (++d->hold > cfg->hold_s) {
+			deck_forget(d);
+			d->conf = 0;
+			return;
+		}
+	}
+
+	/*
+	 * A different tempo altogether (another record with no gap, or a
+	 * first lock on a misleading intro): move to it once it has stood
+	 * for five seconds and fits clearly better than the one held.
+	 */
+	if (free_e.score >= SCORE_LOCK && !close_to(free_e.bpm, d->bpm, 0.04) &&
+	    free_e.score > 1.25 * trk.score &&
+	    (d->alt_run == 0 || close_to(free_e.bpm, d->alt_bpm, 0.01))) {
+		if (d->alt_run == 0)
+			d->alt_bpm = free_e.bpm;
+		if (++d->alt_run >= 5) {
+			d->bpm = free_e.bpm;
+			d->conf = score_conf(free_e.score);
+			d->anchor = d->odf_count - (n < 8 * FPS ? n : 8 * FPS);
+			d->hold = 0;
+			d->alt_run = d->shift_run = 0;
+		}
+	} else {
+		d->alt_run = 0;
+	}
+}
+
+static void deck_second(struct deck *d, int number, const struct config *cfg)
+{
+	double ms = (d->sum_l2 + d->sum_r2) / (2.0 * RATE);
+	double level = ms > 1e-12 ? 10 * log10(ms) : -120;
+	double share = d->frames ? (double)d->tonal / d->frames : 0;
+	double corr = d->sum_l2 > 0 && d->sum_r2 > 0 ?
+		d->sum_lr / sqrt(d->sum_l2 * d->sum_r2) : 1;
+	double balance = d->sum_l2 > 0 && d->sum_r2 > 0 ?
+		fabs(10 * log10(d->sum_l2 / d->sum_r2)) : 99;
+	int quadrature = fabs(corr) < 0.3 && balance < 6;
+	const char *state;
+
+	d->sum_l2 = d->sum_r2 = d->sum_lr = 0;
+	d->frames = d->tonal = 0;
+
+	if (level < cfg->silence_db) {
+		/* A gap of a second or two is part of the music; more is not. */
+		if (++d->silent_run >= 3) {
+			deck_forget(d);
+			d->tc_run = 0;
+			d->conf = 0;
+		}
+		state = d->locked ? "locked" : "silent";
+	} else {
+		d->silent_run = 0;
+		/*
+		 * A control record is one tone (1 kHz at 33 rpm, moving with
+		 * the platter), left and right equally loud and a quarter
+		 * cycle apart, so uncorrelated. Both together start the
+		 * timecode state: a whistled solo is a tone too, but not that
+		 * kind of stereo. A scratch smears the tone, so once started
+		 * the state needs less of it, and outlasts two seconds without.
+		 */
+		if (quadrature && share >= (d->tc_run ? 0.15 : 0.6))
+			d->tc_run = 3;
+		else if (d->tc_run)
+			d->tc_run--;
+		if (d->tc_run) {
+			deck_forget(d);
+			d->conf = 0;
+			state = "timecode";
+		} else {
+			deck_track(d, cfg);
+			state = d->locked ? "locked" : "listening";
+			/* In a breakdown the count goes on by itself. */
+			if (cfg->beats && d->locked && d->hold == 0)
+				beat_follow(d, cfg);
+		}
+	}
+	d->listening = !strcmp(state, "listening");
+	printf("%d %s %.2f %.2f %.1f", number, state, d->locked ? d->bpm : 0.0,
+	       d->conf, level);
+	if (cfg->debug)
+		printf(" free=%.2f/%.3f tonal=%.2f corr=%.2f hold=%d",
+		       d->cand[0], d->cand_score[0], share, corr, d->hold);
+	putchar('\n');
+}
+
+static volatile sig_atomic_t start_again[2];
+
+static void on_signal(int sig)
+{
+	start_again[sig == SIGUSR1 ? 0 : 1] = 1;
+}
+
+static void usage(FILE *f)
+{
+	fputs("usage: djmt1-bpm [options] < raw 48 kHz audio\n"
+	      "  --range LO:HI   tempos reported, BPM (default 75:150). HI is at most twice\n"
+	      "                  LO: at exactly twice, every tempo has one reading in range\n"
+	      "                  (174 reads 87.00); narrower, some tempos have none.\n"
+	      "  --channels N    interleaved channels on stdin (default 6: deck 1 is\n"
+	      "                  channels 1-2, deck 2 is 3-4). 2 is one deck, for tests.\n"
+	      "  --format F      s24 (3 bytes, little-endian; default) or s16\n"
+	      "  --silence DB    below this level a deck is silent (default -60)\n"
+	      "  --hold S        seconds a tempo is kept with no beat to hear (default 30)\n"
+	      "  --beats         also print each beat (and, before there is a tempo, each hit)\n"
+	      "  --beat-lead MS  print a beat this long before it is heard (default 0)\n"
+	      "  --debug         more fields on each line\n"
+	      "One line per deck per second of audio: deck state bpm confidence level.\n", f);
+}
+
+int main(int argc, char **argv)
+{
+	struct config cfg = { 75, 150, -60, 30, 6, 3, 0, 0, 0 };
+	static struct deck deck[2];
+	static unsigned char buf[65536];
+	size_t have = 0, frame_bytes;
+	long in_second = 0;
+	double floor_rms;
+	int ndecks, i, idle = 0;
+
+	for (i = 1; i < argc; i++) {
+		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+
+		if (!strcmp(a, "--debug")) {
+			cfg.debug = 1;
+		} else if (!strcmp(a, "--beats")) {
+			cfg.beats = 1;
+		} else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+			usage(stdout);
+			return 0;
+		} else if (!v) {
+			usage(stderr);
+			return 2;
+		} else if (!strcmp(a, "--range")) {
+			if (sscanf(v, "%lf:%lf", &cfg.bpm_lo, &cfg.bpm_hi) != 2 ||
+			    cfg.bpm_lo < 30 || cfg.bpm_hi > 300 ||
+			    cfg.bpm_hi < cfg.bpm_lo * 1.2 ||
+			    cfg.bpm_hi > cfg.bpm_lo * 2.0001) {
+				fputs("djmt1-bpm: --range wants LO:HI within 30:300, HI from 1.2 to 2 times LO\n", stderr);
+				return 2;
+			}
+			i++;
+		} else if (!strcmp(a, "--channels")) {
+			cfg.channels = atoi(v);
+			i++;
+		} else if (!strcmp(a, "--format")) {
+			cfg.bytes = !strcmp(v, "s16") ? 2 : !strcmp(v, "s24") ? 3 : 0;
+			i++;
+		} else if (!strcmp(a, "--silence")) {
+			cfg.silence_db = atof(v);
+			i++;
+		} else if (!strcmp(a, "--beat-lead")) {
+			cfg.lead = atof(v) * FPS / 1000;
+			i++;
+		} else if (!strcmp(a, "--hold")) {
+			cfg.hold_s = atoi(v);
+			i++;
+		} else {
+			usage(stderr);
+			return 2;
+		}
+	}
+	if (cfg.channels < 2 || cfg.channels > 32 || !cfg.bytes || cfg.hold_s < 0) {
+		usage(stderr);
+		return 2;
+	}
+	ndecks = cfg.channels >= 4 ? 2 : 1;
+	frame_bytes = (size_t)cfg.channels * cfg.bytes;
+	floor_rms = pow(10, cfg.silence_db / 20);
+	tables_init();
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	{
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = on_signal;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGUSR1, &sa, NULL);
+		sigaction(SIGUSR2, &sa, NULL);
+	}
+
+	for (;;) {
+		struct pollfd pfd = { 0, POLLIN, 0 };
+		ssize_t got;
+		size_t off;
+		int rc = poll(&pfd, 1, 1000);
+
+		for (i = 0; i < ndecks; i++) {
+			if (start_again[i]) {
+				start_again[i] = 0;
+				deck_forget(&deck[i]);
+				deck[i].tc_run = 0;
+				deck[i].conf = 0;
+			}
+		}
+
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc == 0) {
+			/*
+			 * No audio is arriving (nothing is capturing on the
+			 * main device): after two seconds of that, say silent.
+			 */
+			if (++idle >= 2) {
+				for (i = 0; i < ndecks; i++) {
+					deck_forget(&deck[i]);
+					deck[i].tc_run = 0;
+					printf("%d silent 0.00 0.00 -120.0\n", i + 1);
+				}
+			}
+			continue;
+		}
+		got = read(0, buf + have, sizeof(buf) - have);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		idle = 0;
+		have += (size_t)got;
+		for (off = 0; off + frame_bytes <= have; off += frame_bytes) {
+			const unsigned char *p = buf + off;
+
+			for (i = 0; i < ndecks; i++) {
+				const unsigned char *q = p + (size_t)i * 2 * cfg.bytes;
+				float l, r;
+
+				if (cfg.bytes == 3) {
+					l = (float)((int32_t)((uint32_t)q[0] << 8 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 24) >> 8) / 8388608.0f;
+					r = (float)((int32_t)((uint32_t)q[3] << 8 | (uint32_t)q[4] << 16 | (uint32_t)q[5] << 24) >> 8) / 8388608.0f;
+				} else {
+					l = (float)(int16_t)(q[0] | q[1] << 8) / 32768.0f;
+					r = (float)(int16_t)(q[2] | q[3] << 8) / 32768.0f;
+				}
+				deck_sample(&deck[i], i + 1, &cfg, l, r, floor_rms);
+			}
+			if (++in_second == RATE) {
+				in_second = 0;
+				for (i = 0; i < ndecks; i++)
+					deck_second(&deck[i], i + 1, &cfg);
+				fflush(stdout);
+			}
+		}
+		have -= off;
+		memmove(buf, buf + off, have);
+	}
+	return 0;
+}

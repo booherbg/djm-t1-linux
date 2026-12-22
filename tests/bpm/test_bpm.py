@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Tests of bpm/djmt1_bpm.c on synthetic audio: a drum pattern at a known
+tempo, silence, noise, a control record's tone. No recordings needed.
+
+    python3 -m unittest discover -s tests/bpm          (or tests/run-offline.sh --only bpm)
+
+Builds the detector with $CC (default cc) into a temporary folder. The tests
+are skipped when there is no C compiler."""
+import array
+import math
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCE = os.path.join(HERE, "..", "..", "bpm", "djmt1_bpm.c")
+RATE = 48000
+
+
+def db(x):
+    return 10 ** (x / 20.0)
+
+
+def _burst(seconds, tone_hz, decay, rng):
+    """One drum hit: a decaying tone (tone_hz) or decaying noise (0)."""
+    n = int(seconds * RATE)
+    if tone_hz:
+        return [math.sin(2 * math.pi * tone_hz * i / RATE) * math.exp(-i / (decay * RATE))
+                for i in range(n)]
+    return [(rng.random() * 2 - 1) * math.exp(-i / (decay * RATE)) for i in range(n)]
+
+
+def drums(bpm, seconds, level_db=-12.0, start_beat=0.0, seed=1):
+    """A four-on-the-floor bar as mono floats: kick on every beat, snare on
+    two and four, hats on the off-beats, a bass note that moves each bar."""
+    rng = random.Random(seed)
+    kick, snare, hat = _burst(0.18, 55, 0.05, rng), _burst(0.12, 0, 0.03, rng), _burst(0.04, 0, 0.008, rng)
+    n = int(seconds * RATE)
+    out = [0.0] * n
+    beat = 60.0 * RATE / bpm
+
+    def add(at, hit, gain):
+        at = int(round(at))
+        for i, v in enumerate(hit[:max(0, n - at)]):
+            out[at + i] += gain * v
+
+    k = 0
+    while (k + start_beat) * beat < n:
+        t = (k + start_beat) * beat
+        add(t, kick, 0.6)
+        if k % 2 == 1:
+            add(t, snare, 0.35)
+        if t + beat / 2 < n:
+            add(t + beat / 2, hat, 0.2)
+        k += 1
+    notes = (55.0, 65.4, 49.0, 73.4)
+    for i in range(n):
+        out[i] += 0.12 * math.sin(2 * math.pi * notes[int(i / (4 * beat)) % 4] * i / RATE)
+    g = db(level_db) / 0.6
+    return [v * g for v in out]
+
+
+def pad(seconds, level_db=-18.0):
+    """A held chord: music with no beat in it."""
+    n = int(seconds * RATE)
+    g = db(level_db) / 3
+    return [g * (math.sin(2 * math.pi * 220.0 * i / RATE) + math.sin(2 * math.pi * 277.2 * i / RATE) +
+                 math.sin(2 * math.pi * 329.6 * i / RATE)) for i in range(n)]
+
+
+def noise(seconds, level_db, seed=2, crackle_per_s=0.0):
+    """White noise at an RMS level, with a record's clicks if asked."""
+    rng = random.Random(seed)
+    n = int(seconds * RATE)
+    a = db(level_db) * math.sqrt(3.0)
+    out = [(rng.random() * 2 - 1) * a for _ in range(n)]
+    for _ in range(int(crackle_per_s * seconds)):
+        at, amp = rng.randrange(n - 8), (0.05 + 0.4 * rng.random() ** 2) * rng.choice((-1, 1))
+        for i in range(8):
+            out[at + i] += amp * (-0.7) ** i
+    return out
+
+
+def timecode(seconds, pitch=1.0, seed=3):
+    """Left and right of a Serato control record: a 1 kHz carrier (times
+    PITCH) whose cycles take one of two heights, the channels a quarter cycle
+    apart. Levels as measured on CV02 (tests/dvs/make_test_wav.py)."""
+    rng = random.Random(seed)
+    n = int(seconds * RATE)
+    freq = 1000.0 * pitch
+    amp = [0.18 if rng.getrandbits(1) else 0.135 for _ in range(int(freq * seconds) + 3)]
+    left, right = [0.0] * n, [0.0] * n
+    for i in range(n):
+        u = freq * i / RATE
+        k = int(u)
+        a = amp[k] + (amp[k + 1] - amp[k]) * (u - k)
+        left[i] = a * math.sin(2 * math.pi * u)
+        right[i] = a * math.cos(2 * math.pi * u)
+    return left, right
+
+
+def mix(*signals):
+    n = min(len(s) for s in signals)
+    return [sum(s[i] for s in signals) for i in range(n)]
+
+
+def s16(*channels):
+    """Interleave float channels (full scale 1.0) as S16_LE bytes."""
+    n = min(len(c) for c in channels)
+    out = array.array("h", bytes(2 * n * len(channels)))
+    for c, ch in enumerate(channels):
+        out[c::len(channels)] = array.array(
+            "h", [max(-32768, min(32767, int(round(v * 32767)))) for v in ch[:n]])
+    if sys.byteorder == "big":
+        out.byteswap()
+    return out.tobytes()
+
+
+def s24(*channels):
+    """Interleave float channels as S24_3LE bytes, the mixer's own format."""
+    n = min(len(c) for c in channels)
+    out = bytearray(3 * n * len(channels))
+    for c, ch in enumerate(channels):
+        for i in range(n):
+            v = max(-8388608, min(8388607, int(round(ch[i] * 8388607)))) & 0xFFFFFF
+            o = 3 * (i * len(channels) + c)
+            out[o] = v & 0xFF
+            out[o + 1] = (v >> 8) & 0xFF
+            out[o + 2] = v >> 16
+    return bytes(out)
+
+
+class Detector(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cc = os.environ.get("CC", "cc")
+        if not shutil.which(cc):
+            raise unittest.SkipTest("no C compiler (%s)" % cc)
+        cls.tmp = tempfile.mkdtemp(prefix="bpm-test.")
+        cls.exe = os.path.join(cls.tmp, "djmt1-bpm")
+        r = subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-o", cls.exe, SOURCE, "-lm"],
+                           capture_output=True, text=True)
+        if r.returncode or r.stderr.strip():
+            shutil.rmtree(cls.tmp)
+            raise AssertionError("djmt1_bpm.c does not compile cleanly:\n" + r.stderr)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_detector(self, audio, *args):
+        """Feed bytes; return {deck: [(state, bpm, confidence, level), ...]}."""
+        r = subprocess.run([self.exe] + list(args), input=audio, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        decks = {}
+        for line in r.stdout.decode().splitlines():
+            deck, state, bpm, conf, level = line.split()
+            self.assertRegex(bpm, r"^\d+\.\d\d$")
+            self.assertTrue(0 <= float(conf) <= 1, line)
+            decks.setdefault(int(deck), []).append((state, float(bpm), float(conf), float(level)))
+        return decks
+
+    def stereo(self, mono_or_pair, *args):
+        pair = mono_or_pair if isinstance(mono_or_pair, tuple) else (mono_or_pair, mono_or_pair)
+        return self.run_detector(s16(*pair), "--channels", "2", "--format", "s16", *args)[1]
+
+    def assert_tempo(self, lines, bpm, lock_by=12, tol=0.3):
+        """Locked by LOCK_BY seconds, never unlocked after, and every locked
+        reading within TOL of BPM."""
+        states = [s for s, _, _, _ in lines]
+        self.assertIn("locked", states, "never locked")
+        first = states.index("locked")
+        self.assertLessEqual(first + 1, lock_by, "locked late")
+        self.assertEqual(set(states[first:]), {"locked"}, "lost the lock")
+        for i, (s, b, _, _) in enumerate(lines):
+            if s == "locked":
+                self.assertAlmostEqual(b, bpm, delta=tol, msg="second %d" % (i + 1))
+            else:
+                self.assertEqual(b, 0.0, "a tempo shown while not locked")
+
+    def assert_never_locks(self, lines, state):
+        self.assertTrue(lines)
+        for i, (s, b, _, _) in enumerate(lines):
+            self.assertEqual(s, state, "second %d" % (i + 1))
+            self.assertEqual(b, 0.0)
+
+    def test_steady_tempos(self):
+        for bpm in (120.0, 97.3, 133.33):
+            with self.subTest(bpm=bpm):
+                self.assert_tempo(self.stereo(drums(bpm, 25)), bpm)
+
+    def test_quiet_noisy_record(self):
+        audio = mix(drums(126.0, 25, level_db=-36), noise(25, -62, crackle_per_s=2))
+        self.assert_tempo(self.stereo(audio), 126.0)
+
+    def test_loud_clipped_record(self):
+        self.assert_tempo(self.stereo(drums(110.0, 25, level_db=3)), 110.0)
+
+    def test_range_decides_half_or_double(self):
+        audio = drums(174.0, 25)
+        self.assert_tempo(self.stereo(audio), 87.0)
+        self.assert_tempo(self.stereo(audio, "--range", "100:200"), 174.0)
+        self.assert_tempo(self.stereo(drums(70.0, 25)), 140.0)
+        self.assert_tempo(self.stereo(drums(70.0, 25), "--range", "60:120"), 70.0)
+
+    def test_follows_the_pitch_fader(self):
+        # 124 BPM, then the platter 4% faster from second 20 on.
+        audio = drums(124.0, 20) + drums(124.0 * 1.04, 20, seed=5)
+        lines = self.stereo(audio)
+        self.assert_tempo(lines[:20], 124.0)
+        self.assert_tempo(lines[27:], 124.0 * 1.04, lock_by=1, tol=0.5)
+        self.assertEqual({s for s, _, _, _ in lines[20:27]} - {"locked", "listening"}, set())
+
+    def test_holds_through_a_breakdown(self):
+        audio = drums(128.0, 20) + pad(12) + drums(128.0, 15, seed=7)
+        lines = self.stereo(audio)
+        self.assert_tempo(lines, 128.0)
+        self.assertLess(lines[28][2], lines[18][2], "confidence should fall in the breakdown")
+
+    def test_silence(self):
+        self.assert_never_locks(self.stereo([0.0] * (20 * RATE)), "silent")
+
+    def test_noise_floor_is_silent(self):
+        # The mixer's idle inputs: about -83 dBFS.
+        self.assert_never_locks(self.stereo(noise(40, -83)), "silent")
+
+    def test_surface_noise_never_locks(self):
+        self.assert_never_locks(self.stereo(noise(90, -48, crackle_per_s=4)), "listening")
+
+    def test_timecode_never_gets_a_tempo(self):
+        for pitch in (1.0, 0.92, 1.08, 1.35):
+            with self.subTest(pitch=pitch):
+                lines = self.stereo(timecode(30, pitch))
+                # The first second may be judged before the tone has filled it.
+                self.assert_never_locks(lines[1:], "timecode")
+                self.assertEqual(lines[0][1], 0.0)
+
+    def test_one_channel_of_timecode_gets_no_tempo(self):
+        # A dead cartridge channel: not usable timecode, but still no music.
+        left, _ = timecode(40)
+        for s, b, _, _ in self.stereo((left, [0.0] * len(left))):
+            self.assertNotEqual(s, "locked")
+            self.assertEqual(b, 0.0)
+
+    def test_a_mono_tone_is_not_timecode(self):
+        # A solo whistle over the beat: a pure tone, but the same in both channels.
+        n = 25 * RATE
+        tone = [0.25 * math.sin(2 * math.pi * 1000.0 * i / RATE) if 12 * RATE <= i < 16 * RATE else 0.0
+                for i in range(n)]
+        self.assert_tempo(self.stereo(mix(drums(120.0, 25, level_db=-20), tone)), 120.0)
+
+    def test_music_after_timecode(self):
+        left, right = timecode(10)
+        beat = drums(120.0, 25)
+        lines = self.stereo((left + beat, right + beat))
+        self.assert_never_locks(lines[1:10], "timecode")
+        self.assert_tempo(lines[10:], 120.0, lock_by=15)
+
+    def test_six_channels_two_decks(self):
+        # Deck 1 plays a record, deck 2 a control record, and the master
+        # (channels 5-6), which must be ignored, something else again.
+        beat, (tl, tr), master = drums(118.0, 22), timecode(22), drums(140.0, 22, seed=9)
+        decks = self.run_detector(s24(beat, beat, tl, tr, master, master))
+        self.assertEqual(sorted(decks), [1, 2])
+        self.assert_tempo(decks[1], 118.0)
+        self.assert_never_locks(decks[2][1:], "timecode")
+        rms = 10 * math.log10(sum(v * v for v in beat[-RATE:]) / RATE)
+        self.assertAlmostEqual(decks[1][-1][3], rms, delta=0.2)
+
+    def test_bad_arguments(self):
+        for args in (["--range", "100"], ["--range", "60:200"], ["--format", "u8"], ["--nonsense"], ["--channels", "1"]):
+            r = subprocess.run([self.exe] + args, input=b"", capture_output=True)
+            self.assertEqual(r.returncode, 2, args)
+
+
+def run_beats(mono, *args):
+    pcm = array.array("h", (v for x in mono for v in [max(-32768, min(32767, int(x * 32767)))] * 2))
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    out = subprocess.run([Detector.binary, "--channels", "2", "--format", "s16", "--beats", *args],
+                         input=pcm.tobytes(), stdout=subprocess.PIPE, check=True).stdout
+    return [line.split() for line in out.decode().splitlines()]
+
+
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
+class Beats(unittest.TestCase):
+    """--beats: where the beats fall, and starting again on a signal."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not getattr(Detector, "binary", None):
+            cls.tmp = tempfile.TemporaryDirectory()
+            Detector.binary = os.path.join(cls.tmp.name, "djmt1-bpm")
+            subprocess.run([os.environ.get("CC", "cc"), "-O2", "-o", Detector.binary, SOURCE, "-lm"], check=True)
+
+    def test_beats_land_on_the_kick(self):
+        for bpm in (80, 97.3, 128, 149):
+            lines = run_beats(drums(bpm, 30, start_beat=0.3))
+            at = [float(l[2]) for l in lines if l[1] == "beat"]
+            self.assertGreater(len(at), 15 * bpm / 60)
+            for t in at:
+                err = ((t * bpm / 60 - 0.3 + 0.5) % 1 - 0.5) * 60000 / bpm
+                self.assertLess(abs(err), 6, f"{bpm} BPM: a beat {err:.1f} ms off the kick")
+            for a, b in zip(at, at[1:]):
+                self.assertLess(abs((b - a) * bpm / 60 - 1), 0.05)
+
+    def test_lead_moves_the_line_not_the_time(self):
+        audio = drums(120, 20)
+        plain, early = (run_beats(audio, *a) for a in ((), ("--beat-lead", "60")))
+        t = [[l[2] for l in x if l[1] == "beat"] for x in (plain, early)]
+        self.assertTrue(set(t[0]) <= set(t[1]) or set(t[1]) <= set(t[0]) or
+                        abs(float(t[0][0]) - float(t[1][0])) < 0.01)
+
+    def test_hits_only_before_there_is_a_tempo(self):
+        kinds = [l[1] for l in run_beats(drums(120, 20)) if l[1] in ("hit", "beat")]
+        self.assertIn("hit", kinds)
+        self.assertNotIn("hit", kinds[kinds.index("beat"):])
+
+    def test_no_beats_from_noise_or_silence(self):
+        for audio in (noise(15, -60), [0.0] * (10 * RATE)):
+            self.assertFalse([l for l in run_beats(audio) if l[1] == "beat"])
+
+    def test_a_signal_starts_the_deck_again(self):
+        mono = drums(120, 14)
+        pcm = array.array("h", (v for x in mono for v in [int(x * 32767)] * 2)).tobytes()
+        proc = subprocess.Popen([Detector.binary, "--channels", "2", "--format", "s16"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=False)
+        try:
+            proc.stdin.write(pcm)
+            proc.stdin.flush()
+            for _ in range(14):
+                line = proc.stdout.readline().split()
+            self.assertEqual(line[1], b"locked")
+            proc.send_signal(signal.SIGUSR1)
+            time.sleep(0.2)
+            proc.stdin.write(pcm[:RATE * 4 * 2])
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().split()[1], b"listening")
+        finally:
+            proc.stdin.close()
+            proc.wait()
+            proc.stdout.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

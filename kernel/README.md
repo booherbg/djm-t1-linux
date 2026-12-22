@@ -98,6 +98,7 @@ the soundcard from this module.
 |---|---|---|
 | `npkt` | 8 | 1-ms iso packets per URB, 1 to 64. The hw pointer, and so ALSA's period wakeups, move in `npkt`-ms steps. |
 | `nurb` | 4 | URBs in flight per direction, 2 to 16. Playback is copied out of the PCM ring `npkt` x `nurb` ms before it reaches the wire. |
+| `monitor` | 0 | 1 adds a second, capture-only PCM that copies the main capture stream (below). |
 
 The period can be no shorter than one URB (`npkt` x 48 frames, 384 at the
 default): the pointer moves a whole URB per completion. For Mixxx periods of
@@ -108,6 +109,24 @@ Both are read when the module loads. With nothing holding the card open:
 for every boot, put `options djmt1_audio npkt=2 nurb=4` in
 `/etc/modprobe.d/djmt1_audio.conf`. The values in effect are in
 `/sys/module/djmt1_audio/parameters/` and in the module's probe line in `dmesg`.
+
+## Listening in: the monitor PCM
+
+An application that opens `hw:DJMT1Audio,0` (Mixxx) has it to itself. Loaded
+with `monitor=1`, the card gets a second PCM, `hw:DJMT1Audio,1` ("DJM-T1
+capture monitor"), capture only, on which another program can read what the
+first is capturing: the same six channels, S24_3LE, 48 kHz.
+
+```sh
+arecord -D hw:DJMT1Audio,1 -c 6 -f S24_3LE -r 48000 -t raw | ../bpm/djmt1-bpm
+```
+
+It is a copy and nothing more: the monitor owns no USB traffic and cannot
+start, stop or slow the main streams. Audio arrives on it only while something
+is capturing on device 0; otherwise a reader just waits. A reader that falls
+behind gets an overrun on the monitor alone. The stats file gains four
+`monitor.` lines (`running`, `starts`, `xruns`, `packets`). Without the
+parameter the card has its one PCM, as before.
 
 ## Stream health
 

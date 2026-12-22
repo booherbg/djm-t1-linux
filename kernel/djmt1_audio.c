@@ -24,6 +24,10 @@
 //
 // Stream health counters are in /proc/asound/DJMT1Audio/stats.
 //
+// With monitor=1 the card has a second, capture-only PCM (device 1) that gets
+// a copy of whatever the main capture stream receives, for a program that
+// wants to listen while another holds device 0. See djmt1_monitor_urb().
+//
 // Build (out-of-tree): make -C kernel   (needs the running kernel's build tree)
 
 #include <linux/atomic.h>
@@ -115,6 +119,16 @@ module_param(set_rate, bool, 0644);
 MODULE_PARM_DESC(set_rate,
 		 "Send SET_CUR 48 kHz to the capture endpoint at prepare (experimental, default off)");
 
+/*
+ * A second PCM for listening in: hw:DJMT1Audio,1, capture only, fed a copy of
+ * every capture packet the main stream (device 0) takes. Read at probe. Off,
+ * the card has its one PCM and nothing else changes.
+ */
+static bool monitor;
+module_param(monitor, bool, 0444);
+MODULE_PARM_DESC(monitor,
+		 "Add a capture-only PCM (device 1) that copies the main capture stream (default off)");
+
 struct djmt1;
 
 /* The moment a capture dropout began, for the stats file. */
@@ -175,11 +189,28 @@ struct djmt1_stream {
 	struct djmt1_stats st;
 };
 
+/*
+ * The monitor PCM's stream. It owns no URBs: the main capture stream's
+ * completion handler copies into its ring. running, hwptr and period_pos are
+ * only touched under the monitor substream's own stream lock, which the ALSA
+ * core already holds around trigger and pointer.
+ */
+struct djmt1_monitor {
+	struct snd_pcm_substream *substream; /* NULL unless monitor=1; set at probe */
+	bool running;            /* between TRIGGER_START and TRIGGER_STOP */
+	unsigned int hwptr;      /* frame offset into the ALSA ring */
+	unsigned int period_pos; /* frames since last period elapse */
+	unsigned int starts;     /* TRIGGER_STARTs */
+	unsigned int xruns;      /* stops the ALSA core made on an xrun */
+	unsigned int pkts;       /* packets copied */
+};
+
 struct djmt1 {
 	struct usb_device *udev;
 	struct usb_interface *intf;
 	struct snd_card *card;
 	struct snd_pcm *pcm;
+	struct djmt1_monitor monitor;
 	struct djmt1_stream capture; /* device -> host, EP_IN  */
 	struct djmt1_stream playback;/* host -> device, EP_OUT */
 	spinlock_t lock;
@@ -431,6 +462,61 @@ static void djmt1_check_in_pkt(struct djmt1_stream *s, const u8 *pkt,
 	djmt1_maybe_restart(s);
 }
 
+/*
+ * Copy a completed capture URB's packets to the monitor PCM, if it is there
+ * and running. The main stream has had them already and is not touched.
+ *
+ * Everything happens under the monitor substream's stream lock. The ALSA core
+ * calls the monitor's trigger with that lock held, so "running" cannot change
+ * while we copy, and it stops a stream (TRIGGER_STOP) before any hw_params,
+ * hw_free, close or disconnect takes its buffer or runtime away. Once STOP has
+ * returned, no completion gets past the test below, and one that was in here
+ * has finished, because STOP waited for the lock. The lock is a spinlock held
+ * for short stretches by the monitor's reader, so the wait here is bounded
+ * whatever that reader does; a reader that falls behind gets an xrun from
+ * snd_pcm_period_elapsed_under_stream_lock(), which stops the monitor alone.
+ *
+ * The substream itself, like the chip, lives until the card is freed, and
+ * disconnect kills the URBs before that.
+ */
+static void djmt1_monitor_urb(struct djmt1 *chip, struct urb *urb)
+{
+	struct djmt1_monitor *m = &chip->monitor;
+	struct snd_pcm_substream *ss = m->substream;
+	unsigned long flags;
+	int i;
+
+	/* Unlocked look, to stay out of the way when nobody listens. */
+	if (!ss || !READ_ONCE(m->running))
+		return;
+	snd_pcm_stream_lock_irqsave(ss, flags);
+	for (i = 0; i < urb->number_of_packets && m->running; i++) {
+		struct snd_pcm_runtime *rt = ss->runtime;
+		unsigned char *pkt = urb->transfer_buffer + urb->iso_frame_desc[i].offset;
+		unsigned int n = urb->iso_frame_desc[i].actual_length / FRAME_BYTES;
+		unsigned int buf_frames = rt->buffer_size;
+		unsigned int first;
+
+		if (urb->iso_frame_desc[i].status || !n)
+			continue;
+		/* A packet (56 frames at most) is shorter than any buffer. */
+		first = min(n, buf_frames - m->hwptr);
+		memcpy(rt->dma_area + m->hwptr * FRAME_BYTES, pkt,
+		       first * FRAME_BYTES);
+		memcpy(rt->dma_area, pkt + first * FRAME_BYTES,
+		       (n - first) * FRAME_BYTES);
+		m->hwptr = (m->hwptr + n) % buf_frames;
+		m->pkts++;
+		m->period_pos += n;
+		if (m->period_pos >= rt->period_size) {
+			m->period_pos %= rt->period_size;
+			/* May stop the monitor on an xrun: the loop then ends. */
+			snd_pcm_period_elapsed_under_stream_lock(ss);
+		}
+	}
+	snd_pcm_stream_unlock_irqrestore(ss, flags);
+}
+
 static void djmt1_in_complete(struct urb *urb)
 {
 	struct djmt1_stream *s = urb->context;
@@ -455,6 +541,7 @@ static void djmt1_in_complete(struct urb *urb)
 		djmt1_fb_give(s->chip, len / FRAME_BYTES);
 		djmt1_transfer(s, pkt, len / FRAME_BYTES, true);
 	}
+	djmt1_monitor_urb(s->chip, urb);
 resubmit:
 	if (atomic_read(&s->running)) {
 		for (i = 0; i < urb->number_of_packets; i++) {
@@ -818,6 +905,90 @@ static const struct snd_pcm_ops djmt1_ops = {
 	.pointer = djmt1_pointer,
 };
 
+/*
+ * The monitor PCM (monitor=1). No URBs, so no hw_free and nothing to reap:
+ * the core calls trigger and pointer under the stream lock, which is also
+ * what djmt1_monitor_urb() copies under.
+ */
+static int djmt1_monitor_open(struct snd_pcm_substream *ss)
+{
+	struct djmt1 *chip = snd_pcm_substream_chip(ss);
+	int err;
+
+	ss->runtime->hw = djmt1_hw;
+	/* The pointer moves a whole URB at a time, as the main stream's does. */
+	err = snd_pcm_hw_constraint_minmax(ss->runtime,
+					   SNDRV_PCM_HW_PARAM_PERIOD_SIZE,
+					   chip->capture.npkt * FRAMES_PER_PKT,
+					   UINT_MAX);
+	return err < 0 ? err : 0;
+}
+
+static int djmt1_monitor_prepare(struct snd_pcm_substream *ss)
+{
+	struct djmt1 *chip = snd_pcm_substream_chip(ss);
+	struct djmt1_monitor *m = &chip->monitor;
+
+	/* Not running here (the core refuses prepare then); locked all the same. */
+	snd_pcm_stream_lock_irq(ss);
+	m->hwptr = 0;
+	m->period_pos = 0;
+	snd_pcm_stream_unlock_irq(ss);
+	return 0;
+}
+
+static int djmt1_monitor_trigger(struct snd_pcm_substream *ss, int cmd)
+{
+	struct djmt1 *chip = snd_pcm_substream_chip(ss);
+	struct djmt1_monitor *m = &chip->monitor;
+
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+		m->starts++;
+		WRITE_ONCE(m->running, true);
+		return 0;
+	case SNDRV_PCM_TRIGGER_STOP:
+		WRITE_ONCE(m->running, false);
+		if (djmt1_stop_is_xrun(ss))
+			m->xruns++;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static snd_pcm_uframes_t djmt1_monitor_pointer(struct snd_pcm_substream *ss)
+{
+	struct djmt1 *chip = snd_pcm_substream_chip(ss);
+
+	return chip->monitor.hwptr;
+}
+
+static const struct snd_pcm_ops djmt1_monitor_ops = {
+	.open = djmt1_monitor_open,
+	.close = djmt1_close,
+	.prepare = djmt1_monitor_prepare,
+	.trigger = djmt1_monitor_trigger,
+	.pointer = djmt1_monitor_pointer,
+};
+
+/* The monitor PCM, device 1: capture only, and named unlike device 0. */
+static int djmt1_monitor_new(struct djmt1 *chip)
+{
+	struct snd_pcm *pcm;
+	int err;
+
+	err = snd_pcm_new(chip->card, "DJM-T1 monitor", 1, 0, 1, &pcm);
+	if (err < 0)
+		return err;
+	pcm->private_data = chip;
+	strscpy(pcm->name, "DJM-T1 capture monitor", sizeof(pcm->name));
+	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &djmt1_monitor_ops);
+	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_VMALLOC, NULL, 0, 0);
+	chip->monitor.substream = pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
+	return 0;
+}
+
 static void djmt1_proc_stream(struct snd_info_buffer *buf, const char *dir,
 			      struct djmt1_stream *s, bool capture)
 {
@@ -891,6 +1062,14 @@ static void djmt1_proc_read(struct snd_info_entry *entry,
 		    READ_ONCE(implicit_fb), READ_ONCE(set_rate));
 	djmt1_proc_stream(buf, "capture", &chip->capture, true);
 	djmt1_proc_stream(buf, "playback", &chip->playback, false);
+	if (chip->monitor.substream) {
+		struct djmt1_monitor *m = &chip->monitor;
+
+		snd_iprintf(buf, "monitor.running %d\n", READ_ONCE(m->running));
+		snd_iprintf(buf, "monitor.starts %u\n", m->starts);
+		snd_iprintf(buf, "monitor.xruns %u\n", m->xruns);
+		snd_iprintf(buf, "monitor.packets %u\n", m->pkts);
+	}
 }
 
 static const char * const djmt1_sync_names[] = {
@@ -980,6 +1159,12 @@ static int djmt1_probe(struct usb_interface *intf,
 	snd_pcm_set_managed_buffer_all(chip->pcm, SNDRV_DMA_TYPE_VMALLOC,
 				       NULL, 0, 0);
 
+	if (monitor) {
+		err = djmt1_monitor_new(chip);
+		if (err < 0)
+			goto fail;
+	}
+
 	chip->capture.substream = chip->pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream;
 	chip->playback.substream = chip->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
 	chip->capture.chip = chip;
@@ -1037,7 +1222,9 @@ static void djmt1_disconnect(struct usb_interface *intf)
 	/*
 	 * After this no new PCM ioctl reaches the driver, but a prepare or
 	 * hw_free already inside it may still be walking the URBs: free them
-	 * under the mutex those hold, and make the next one a no-op.
+	 * under the mutex those hold, and make the next one a no-op. It has
+	 * also stopped the monitor PCM, and freeing the capture URBs waits out
+	 * the last completion that could copy to it.
 	 */
 	snd_card_disconnect(chip->card);
 	mutex_lock(&chip->mutex);

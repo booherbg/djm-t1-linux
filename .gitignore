@@ -37,3 +37,4 @@ __pycache__/
 tests/**/*.wav
 tests/**/*.raw
 tests/**/*.part
+bpm/djmt1-bpm
