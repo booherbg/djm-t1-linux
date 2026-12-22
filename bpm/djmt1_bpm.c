@@ -20,6 +20,13 @@
 // confidence  0 to 1: how periodic the last seconds were at that tempo
 // level   RMS of the deck's two channels over the second, dB re full scale
 //
+// With --beats there are lines in between, as the beats go by:
+//
+//   <deck> beat <seconds>    locked: a beat, at this time in the audio read
+//   <deck> hit <seconds>     listening: something struck, no tempo yet
+//
+// SIGUSR1 makes deck 1 forget its tempo and start again, SIGUSR2 deck 2.
+//
 // How: each deck is mixed to mono, decimated to 12 kHz, and turned into an
 // onset curve at 200 frames a second (a log-spectral flux over 17 bands). The
 // tempo is the lag at which that curve's autocorrelation, summed over the
@@ -34,6 +41,7 @@
 #include <errno.h>
 #include <math.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +73,13 @@
 #define SHIFT_GAIN 1.3          /* a pitch change: the last 5 s fit the new tempo */
 #define SHIFT_MARGIN 0.05       /* this much better than the old */
 
+/* Beats (--beats). */
+#define PHASE_WIN (6 * FPS)     /* the stretch a beat's place is read from */
+#define LOW_BANDS 5             /* up to 190 Hz: the kick says where the beat is */
+#define LOW_WEIGHT 2.0          /* against the whole curve, where hats count too */
+#define ONSET_LATE 2.2          /* frames from a drum hit to its peak in the curve */
+#define HIT_GAP (FPS * 3 / 20)  /* 150 ms between hits */
+
 struct config {
 	double bpm_lo, bpm_hi;
 	double silence_db;
@@ -72,6 +87,8 @@ struct config {
 	int channels;
 	int bytes;              /* per sample: 2 or 3 */
 	int debug;
+	int beats;              /* print beat and hit lines */
+	double lead;            /* print them this many frames early */
 };
 
 struct estimate {
@@ -91,6 +108,7 @@ struct deck {
 	float ref;              /* slow peak of the frame RMS: the level 0 dB means */
 	/* the onset curve */
 	float odf[ODF_N];
+	float low[ODF_N];       /* the same from the lowest bands only */
 	long odf_count;         /* frames written since the start */
 	long odf_from;          /* first frame of the present stretch of music */
 	/* this second */
@@ -106,6 +124,14 @@ struct deck {
 	double cand_score[3];
 	int shift_run, alt_run;
 	double alt_bpm;
+	/* beats: positions are frames of the onset curve, where a hit peaks */
+	int phased;
+	double next_beat, told_beat;
+	double jump;            /* a different place seen last time, frames away */
+	int jump_run;
+	int listening;          /* the last second was music without a tempo */
+	double odf_mean;
+	long last_hit;
 };
 
 static float fir[FIR_TAPS];
@@ -181,16 +207,37 @@ static void fft(float *re, float *im)
 	}
 }
 
+/* One frame on: is it time for the next beat, or was something struck? */
+static void deck_beats(struct deck *d, int number, const struct config *cfg, double flux)
+{
+	double at = d->odf_count - 1;           /* the frame just added */
+
+	if (d->locked && d->phased) {
+		double due = d->next_beat - ONSET_LATE;
+
+		if (at >= due - cfg->lead) {
+			printf("%d beat %.3f\n", number, due / FPS);
+			d->told_beat = d->next_beat;
+			d->next_beat += 60.0 * FPS / d->bpm;
+		}
+	} else if (d->listening && !d->locked && flux > 3 * d->odf_mean + 0.5 &&
+		   d->odf_count - d->last_hit > HIT_GAP) {
+		printf("%d hit %.3f\n", number, (at - ONSET_LATE) / FPS);
+		d->last_hit = d->odf_count;
+	}
+	d->odf_mean += (flux - d->odf_mean) / FPS;
+}
+
 /*
  * One 43 ms spectrum, every 5 ms: add a point to the onset curve, and note
  * whether the frame was a single tone (a control record's carrier).
  */
-static void deck_frame(struct deck *d, double floor_rms)
+static void deck_frame(struct deck *d, int number, const struct config *cfg, double floor_rms)
 {
 	static float re[FFT_N], im[FFT_N];
 	float power[FFT_N / 2];
 	float *now, *then;
-	double total = 0, peak = 0, near = 0, flux = 0, rms;
+	double total = 0, peak = 0, near = 0, flux = 0, low = 0, rms;
 	int i, b, k, kpeak = 0;
 
 	for (i = 0; i < FFT_N; i++) {
@@ -237,14 +284,21 @@ static void deck_frame(struct deck *d, double floor_rms)
 			e += power[k];
 		e = sqrt(2 * e / ((double)FFT_N * FFT_N * 0.375));
 		now[b] = (float)log1p(100.0 * e / d->ref);
-		if (now[b] > then[b])
+		if (now[b] > then[b]) {
 			flux += now[b] - then[b];
+			if (b < LOW_BANDS)
+				low += now[b] - then[b];
+		}
 	}
 	d->feat_pos = (d->feat_pos + 1) % (FLUX_LAG + 1);
+	d->low[d->odf_count & (ODF_N - 1)] = (float)low;
 	d->odf[d->odf_count++ & (ODF_N - 1)] = (float)flux;
+	if (cfg->beats)
+		deck_beats(d, number, cfg, flux);
 }
 
-static void deck_sample(struct deck *d, float l, float r, double floor_rms)
+static void deck_sample(struct deck *d, int number, const struct config *cfg,
+			float l, float r, double floor_rms)
 {
 	d->sum_l2 += (double)l * l;
 	d->sum_r2 += (double)r * r;
@@ -270,7 +324,7 @@ static void deck_sample(struct deck *d, float l, float r, double floor_rms)
 	if (++d->hop_fill < HOP)
 		return;
 	d->hop_fill = 0;
-	deck_frame(d, floor_rms);
+	deck_frame(d, number, cfg, floor_rms);
 }
 
 /*
@@ -394,6 +448,104 @@ static void deck_forget(struct deck *d)
 	d->shift_run = d->alt_run = 0;
 	d->cand[0] = d->cand[1] = d->cand[2] = 0;
 	d->odf_from = d->odf_count;
+	d->phased = 0;
+	d->jump_run = 0;
+}
+
+/*
+ * Where in the beat the hits fall: lay the last seconds over themselves one beat
+ * at a time, recent beats counting most, and take the place where the most lands.
+ * The lowest bands count extra, or the hats between the beats would win at times.
+ * Returns the last beat's position, in frames, or -1.
+ */
+static double beat_place(const struct deck *d)
+{
+	static float y[PHASE_WIN];
+	const int half = 2 * FPS / 5;
+	double period = 60.0 * FPS / d->bpm, best = 0, at = -1, prev = 0, cur = 0, next;
+	long have = d->odf_count - d->odf_from;
+	int n = have < PHASE_WIN ? (int)have : PHASE_WIN, i, b, p, steps = (int)ceil(period);
+
+	if (n < 3 * period)
+		return -1;
+	for (i = 0; i < n; i++) {
+		long f = d->odf_count - n + i;
+
+		y[i] = (float)(d->odf[f & (ODF_N - 1)] + LOW_WEIGHT * d->low[f & (ODF_N - 1)]);
+	}
+	{
+		static double cum[PHASE_WIN + 1];
+
+		for (cum[0] = 0, i = 0; i < n; i++)
+			cum[i + 1] = cum[i] + y[i];
+		for (i = 0; i < n; i++) {
+			int a = i < half ? 0 : i - half, e = i + half + 1 > n ? n : i + half + 1;
+			double v = y[i] - (cum[e] - cum[a]) / (e - a);
+
+			y[i] = v > 0 ? (float)v : 0;
+		}
+	}
+	/* p frames before the newest; one step past either end, to interpolate */
+	for (p = -1; p <= steps; p++) {
+		double w = 1;
+
+		next = 0;
+		for (b = 0; ; b++, w *= 0.9) {
+			double t = n - 2 - (p + 1) - b * period;
+			int k = (int)floor(t);
+
+			if (k < 1)
+				break;
+			if (k + 1 < n)
+				next += w * (y[k] + (t - k) * (y[k + 1] - y[k]));
+		}
+		if (p >= 1 && cur > best && cur >= prev && cur >= next) {
+			double curve = prev - 2 * cur + next;
+
+			best = cur;
+			at = p + (curve < 0 ? 0.5 * (prev - next) / curve : 0);
+		}
+		prev = cur;
+		cur = next;
+	}
+	return at < 0 ? -1 : d->odf_count - 2 - at;
+}
+
+/* Once a second while the beat can be heard: keep next_beat on it. */
+static void beat_follow(struct deck *d, const struct config *cfg)
+{
+	double period = 60.0 * FPS / d->bpm, place = beat_place(d), off;
+
+	if (place < 0)
+		return;
+	if (!d->phased) {
+		d->next_beat = place;
+		d->phased = 1;
+		d->jump_run = 0;
+	} else {
+		off = fmod(place - d->next_beat, period);
+		if (off > period / 2)
+			off -= period;
+		if (off < -period / 2)
+			off += period;
+		if (fabs(off) < 0.12 * period) {
+			d->next_beat += 0.5 * off;
+			d->jump_run = 0;
+		} else if (d->jump_run && fabs(off - d->jump) < 0.08 * period) {
+			/* Somewhere else, three seconds running: that is the beat. */
+			if (++d->jump_run >= 3) {
+				d->next_beat += off;
+				d->jump_run = 0;
+			}
+		} else {
+			d->jump = off;
+			d->jump_run = 1;
+		}
+	}
+	/* On to the next one: not the beat just told, nor one long past. */
+	while (d->next_beat < d->told_beat + 0.6 * period ||
+	       d->next_beat - ONSET_LATE - cfg->lead < d->odf_count - 0.2 * period)
+		d->next_beat += period;
 }
 
 static double score_conf(double score)
@@ -569,14 +721,25 @@ static void deck_second(struct deck *d, int number, const struct config *cfg)
 		} else {
 			deck_track(d, cfg);
 			state = d->locked ? "locked" : "listening";
+			/* In a breakdown the count goes on by itself. */
+			if (cfg->beats && d->locked && d->hold == 0)
+				beat_follow(d, cfg);
 		}
 	}
+	d->listening = !strcmp(state, "listening");
 	printf("%d %s %.2f %.2f %.1f", number, state, d->locked ? d->bpm : 0.0,
 	       d->conf, level);
 	if (cfg->debug)
 		printf(" free=%.2f/%.3f tonal=%.2f corr=%.2f hold=%d",
 		       d->cand[0], d->cand_score[0], share, corr, d->hold);
 	putchar('\n');
+}
+
+static volatile sig_atomic_t start_again[2];
+
+static void on_signal(int sig)
+{
+	start_again[sig == SIGUSR1 ? 0 : 1] = 1;
 }
 
 static void usage(FILE *f)
@@ -590,13 +753,15 @@ static void usage(FILE *f)
 	      "  --format F      s24 (3 bytes, little-endian; default) or s16\n"
 	      "  --silence DB    below this level a deck is silent (default -60)\n"
 	      "  --hold S        seconds a tempo is kept with no beat to hear (default 30)\n"
+	      "  --beats         also print each beat (and, before there is a tempo, each hit)\n"
+	      "  --beat-lead MS  print a beat this long before it is heard (default 0)\n"
 	      "  --debug         more fields on each line\n"
 	      "One line per deck per second of audio: deck state bpm confidence level.\n", f);
 }
 
 int main(int argc, char **argv)
 {
-	struct config cfg = { 75, 150, -60, 30, 6, 3, 0 };
+	struct config cfg = { 75, 150, -60, 30, 6, 3, 0, 0, 0 };
 	static struct deck deck[2];
 	static unsigned char buf[65536];
 	size_t have = 0, frame_bytes;
@@ -609,6 +774,8 @@ int main(int argc, char **argv)
 
 		if (!strcmp(a, "--debug")) {
 			cfg.debug = 1;
+		} else if (!strcmp(a, "--beats")) {
+			cfg.beats = 1;
 		} else if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
 			usage(stdout);
 			return 0;
@@ -633,6 +800,9 @@ int main(int argc, char **argv)
 		} else if (!strcmp(a, "--silence")) {
 			cfg.silence_db = atof(v);
 			i++;
+		} else if (!strcmp(a, "--beat-lead")) {
+			cfg.lead = atof(v) * FPS / 1000;
+			i++;
 		} else if (!strcmp(a, "--hold")) {
 			cfg.hold_s = atoi(v);
 			i++;
@@ -650,12 +820,30 @@ int main(int argc, char **argv)
 	floor_rms = pow(10, cfg.silence_db / 20);
 	tables_init();
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	{
+		struct sigaction sa;
+
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = on_signal;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGUSR1, &sa, NULL);
+		sigaction(SIGUSR2, &sa, NULL);
+	}
 
 	for (;;) {
 		struct pollfd pfd = { 0, POLLIN, 0 };
 		ssize_t got;
 		size_t off;
 		int rc = poll(&pfd, 1, 1000);
+
+		for (i = 0; i < ndecks; i++) {
+			if (start_again[i]) {
+				start_again[i] = 0;
+				deck_forget(&deck[i]);
+				deck[i].tc_run = 0;
+				deck[i].conf = 0;
+			}
+		}
 
 		if (rc < 0 && errno == EINTR)
 			continue;
@@ -694,7 +882,7 @@ int main(int argc, char **argv)
 					l = (float)(int16_t)(q[0] | q[1] << 8) / 32768.0f;
 					r = (float)(int16_t)(q[2] | q[3] << 8) / 32768.0f;
 				}
-				deck_sample(&deck[i], l, r, floor_rms);
+				deck_sample(&deck[i], i + 1, &cfg, l, r, floor_rms);
 			}
 			if (++in_second == RATE) {
 				in_second = 0;

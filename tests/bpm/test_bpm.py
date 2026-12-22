@@ -11,9 +11,11 @@ import math
 import os
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -275,6 +277,75 @@ class Detector(unittest.TestCase):
         for args in (["--range", "100"], ["--range", "60:200"], ["--format", "u8"], ["--nonsense"], ["--channels", "1"]):
             r = subprocess.run([self.exe] + args, input=b"", capture_output=True)
             self.assertEqual(r.returncode, 2, args)
+
+
+def run_beats(mono, *args):
+    pcm = array.array("h", (v for x in mono for v in [max(-32768, min(32767, int(x * 32767)))] * 2))
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    out = subprocess.run([Detector.binary, "--channels", "2", "--format", "s16", "--beats", *args],
+                         input=pcm.tobytes(), stdout=subprocess.PIPE, check=True).stdout
+    return [line.split() for line in out.decode().splitlines()]
+
+
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
+class Beats(unittest.TestCase):
+    """--beats: where the beats fall, and starting again on a signal."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not getattr(Detector, "binary", None):
+            cls.tmp = tempfile.TemporaryDirectory()
+            Detector.binary = os.path.join(cls.tmp.name, "djmt1-bpm")
+            subprocess.run([os.environ.get("CC", "cc"), "-O2", "-o", Detector.binary, SOURCE, "-lm"], check=True)
+
+    def test_beats_land_on_the_kick(self):
+        for bpm in (80, 97.3, 128, 149):
+            lines = run_beats(drums(bpm, 30, start_beat=0.3))
+            at = [float(l[2]) for l in lines if l[1] == "beat"]
+            self.assertGreater(len(at), 15 * bpm / 60)
+            for t in at:
+                err = ((t * bpm / 60 - 0.3 + 0.5) % 1 - 0.5) * 60000 / bpm
+                self.assertLess(abs(err), 6, f"{bpm} BPM: a beat {err:.1f} ms off the kick")
+            for a, b in zip(at, at[1:]):
+                self.assertLess(abs((b - a) * bpm / 60 - 1), 0.05)
+
+    def test_lead_moves_the_line_not_the_time(self):
+        audio = drums(120, 20)
+        plain, early = (run_beats(audio, *a) for a in ((), ("--beat-lead", "60")))
+        t = [[l[2] for l in x if l[1] == "beat"] for x in (plain, early)]
+        self.assertTrue(set(t[0]) <= set(t[1]) or set(t[1]) <= set(t[0]) or
+                        abs(float(t[0][0]) - float(t[1][0])) < 0.01)
+
+    def test_hits_only_before_there_is_a_tempo(self):
+        kinds = [l[1] for l in run_beats(drums(120, 20)) if l[1] in ("hit", "beat")]
+        self.assertIn("hit", kinds)
+        self.assertNotIn("hit", kinds[kinds.index("beat"):])
+
+    def test_no_beats_from_noise_or_silence(self):
+        for audio in (noise(15, -60), [0.0] * (10 * RATE)):
+            self.assertFalse([l for l in run_beats(audio) if l[1] == "beat"])
+
+    def test_a_signal_starts_the_deck_again(self):
+        mono = drums(120, 14)
+        pcm = array.array("h", (v for x in mono for v in [int(x * 32767)] * 2)).tobytes()
+        proc = subprocess.Popen([Detector.binary, "--channels", "2", "--format", "s16"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=False)
+        try:
+            proc.stdin.write(pcm)
+            proc.stdin.flush()
+            for _ in range(14):
+                line = proc.stdout.readline().split()
+            self.assertEqual(line[1], b"locked")
+            proc.send_signal(signal.SIGUSR1)
+            time.sleep(0.2)
+            proc.stdin.write(pcm[:RATE * 4 * 2])
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().split()[1], b"listening")
+        finally:
+            proc.stdin.close()
+            proc.wait()
+            proc.stdout.close()
 
 
 if __name__ == "__main__":
