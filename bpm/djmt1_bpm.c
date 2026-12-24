@@ -41,17 +41,24 @@
 // one reading in it: a 174 BPM record reads 87.00. See README.md.
 //
 // C11 and libm, nothing else. Build: cc -O2 -o djmt1-bpm djmt1_bpm.c -lm
+// With -DDJMT1_BPM_LIBRARY it is the library of djmt1_bpm.h instead of a program.
 
 #define _POSIX_C_SOURCE 200809L
-#include <errno.h>
 #include <math.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef DJMT1_BPM_LIBRARY
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
 #include <unistd.h>
+#endif
+#include "djmt1_bpm.h"
+
+/* Working space too big for the stack: one for each thread that feeds a deck. */
+#define SCRATCH static _Thread_local
 
 #define RATE 48000
 #define DECIM 4                 /* 48 kHz -> 12 kHz */
@@ -92,7 +99,8 @@ struct config {
 	int channels;
 	int bytes;              /* per sample: 2 or 3 */
 	int debug;
-	int beats;              /* print beat and hit lines */
+	int beats;              /* follow the beats, and print beat and hit lines */
+	int quiet;              /* print nothing at all (the library) */
 	int key;                /* print key lines (djmt1_key.c) */
 	double lead;            /* print them this many frames early */
 };
@@ -136,6 +144,8 @@ struct deck {
 	double jump;            /* a different place seen last time, frames away */
 	int jump_run;
 	int listening;          /* the last second was music without a tempo */
+	int hears;              /* what the last second was, for the library */
+	double level;
 	double odf_mean;
 	long last_hit;
 };
@@ -222,13 +232,15 @@ static void deck_beats(struct deck *d, int number, const struct config *cfg, dou
 		double due = d->next_beat - ONSET_LATE;
 
 		if (at >= due - cfg->lead) {
-			printf("%d beat %.3f\n", number, due / FPS);
+			if (!cfg->quiet)
+				printf("%d beat %.3f\n", number, due / FPS);
 			d->told_beat = d->next_beat;
 			d->next_beat += 60.0 * FPS / d->bpm;
 		}
 	} else if (d->listening && !d->locked && flux > 3 * d->odf_mean + 0.5 &&
 		   d->odf_count - d->last_hit > HIT_GAP) {
-		printf("%d hit %.3f\n", number, (at - ONSET_LATE) / FPS);
+		if (!cfg->quiet)
+			printf("%d hit %.3f\n", number, (at - ONSET_LATE) / FPS);
 		d->last_hit = d->odf_count;
 	}
 	d->odf_mean += (flux - d->odf_mean) / FPS;
@@ -240,7 +252,7 @@ static void deck_beats(struct deck *d, int number, const struct config *cfg, dou
  */
 static void deck_frame(struct deck *d, int number, const struct config *cfg, double floor_rms)
 {
-	static float re[FFT_N], im[FFT_N];
+	SCRATCH float re[FFT_N], im[FFT_N];
 	float power[FFT_N / 2];
 	float *now, *then;
 	double total = 0, peak = 0, near = 0, flux = 0, low = 0, rms;
@@ -342,8 +354,8 @@ static void deck_sample(struct deck *d, int number, const struct config *cfg,
  */
 static int odf_autocorr(const struct deck *d, int n, int lmax, float *r)
 {
-	static float x[WIN_LONG], y[WIN_LONG];
-	static double cum[WIN_LONG + 1];
+	SCRATCH float x[WIN_LONG], y[WIN_LONG];
+	SCRATCH double cum[WIN_LONG + 1];
 	const int half = 2 * FPS / 5;
 	double mean = 0, r0 = 0;
 	int i, l;
@@ -466,7 +478,7 @@ static void deck_forget(struct deck *d)
  */
 static double beat_place(const struct deck *d)
 {
-	static float y[PHASE_WIN];
+	SCRATCH float y[PHASE_WIN];
 	const int half = 2 * FPS / 5;
 	double period = 60.0 * FPS / d->bpm, best = 0, at = -1, prev = 0, cur = 0, next;
 	long have = d->odf_count - d->odf_from;
@@ -480,7 +492,7 @@ static double beat_place(const struct deck *d)
 		y[i] = (float)(d->odf[f & (ODF_N - 1)] + LOW_WEIGHT * d->low[f & (ODF_N - 1)]);
 	}
 	{
-		static double cum[PHASE_WIN + 1];
+		SCRATCH double cum[PHASE_WIN + 1];
 
 		for (cum[0] = 0, i = 0; i < n; i++)
 			cum[i + 1] = cum[i] + y[i];
@@ -569,7 +581,7 @@ static int close_to(double a, double b, double tol)
 /* A second of music has arrived: lock, follow, hold or give up. */
 static void deck_track(struct deck *d, const struct config *cfg)
 {
-	static float r[LAG_MAX + 1], rs[LAG_MAX + 1];
+	SCRATCH float r[LAG_MAX + 1], rs[LAG_MAX + 1];
 	struct estimate free_e, trk, sh;
 	double now = 0;         /* how well the last five seconds fit the tempo held */
 	long have = d->odf_count - d->odf_from;
@@ -733,6 +745,10 @@ static void deck_second(struct deck *d, int number, const struct config *cfg)
 		}
 	}
 	d->listening = !strcmp(state, "listening");
+	d->hears = level < cfg->silence_db ? DJMT1_SILENCE : d->tc_run ? DJMT1_TIMECODE : DJMT1_MUSIC;
+	d->level = level;
+	if (cfg->quiet)
+		return;
 	printf("%d %s %.2f %.2f %.1f", number, state, d->locked ? d->bpm : 0.0,
 	       d->conf, level);
 	if (cfg->debug)
@@ -740,6 +756,73 @@ static void deck_second(struct deck *d, int number, const struct config *cfg)
 		       d->cand[0], d->cand_score[0], share, corr, d->hold);
 	putchar('\n');
 }
+
+#ifdef DJMT1_BPM_LIBRARY
+
+struct djmt1_beats {
+	struct config cfg;
+	struct deck deck;
+	double floor_rms;
+	int in_second;
+};
+
+struct djmt1_beats *djmt1_beats_new(void)
+{
+	static int ready;
+	struct djmt1_beats *b = calloc(1, sizeof(*b));
+
+	if (!b)
+		return NULL;
+	if (!ready)
+		tables_init();
+	ready = 1;
+	b->cfg = (struct config){ .bpm_lo = 75, .bpm_hi = 150, .silence_db = -60,
+				  .hold_s = 30, .channels = 2, .beats = 1, .quiet = 1 };
+	b->floor_rms = pow(10, b->cfg.silence_db / 20);
+	b->deck.level = -120;
+	return b;
+}
+
+void djmt1_beats_free(struct djmt1_beats *b)
+{
+	free(b);
+}
+
+void djmt1_beats_reset(struct djmt1_beats *b)
+{
+	deck_forget(&b->deck);
+	b->deck.tc_run = 0;
+	b->deck.conf = 0;
+}
+
+void djmt1_beats_feed(struct djmt1_beats *b, const float *stereo, int frames)
+{
+	int i;
+
+	for (i = 0; i < frames; i++) {
+		deck_sample(&b->deck, 1, &b->cfg, stereo[2 * i], stereo[2 * i + 1], b->floor_rms);
+		if (++b->in_second == RATE) {
+			b->in_second = 0;
+			deck_second(&b->deck, 1, &b->cfg);
+		}
+	}
+}
+
+void djmt1_beats_get(const struct djmt1_beats *b, struct djmt1_beats_state *s)
+{
+	const struct deck *d = &b->deck;
+
+	s->hears = d->hears;
+	s->locked = d->locked && d->phased;
+	s->held = d->hold;
+	s->bpm = d->locked ? d->bpm : 0;
+	s->frames_per_beat = d->locked ? 60.0 * RATE / d->bpm : 0;
+	s->beat = (d->next_beat - ONSET_LATE) * HOP * DECIM;
+	s->confidence = d->conf;
+	s->level_db = d->level;
+}
+
+#else   /* the program */
 
 #include "djmt1_key.c"
 
@@ -771,7 +854,7 @@ static void usage(FILE *f)
 
 int main(int argc, char **argv)
 {
-	struct config cfg = { 75, 150, -60, 30, 6, 3, 0, 0, 0, 0 };
+	struct config cfg = { .bpm_lo = 75, .bpm_hi = 150, .silence_db = -60, .hold_s = 30, .channels = 6, .bytes = 3 };
 	static struct deck deck[2];
 	static struct key_deck keys[2];
 	static unsigned char buf[65536];
@@ -921,3 +1004,5 @@ int main(int argc, char **argv)
 	}
 	return 0;
 }
+
+#endif  /* DJMT1_BPM_LIBRARY */

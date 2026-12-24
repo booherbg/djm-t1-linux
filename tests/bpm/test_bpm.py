@@ -348,5 +348,58 @@ class Beats(unittest.TestCase):
             proc.stdout.close()
 
 
+DRIVER = r"""
+#include <stdio.h>
+#include "djmt1_bpm.h"
+int main(void)
+{
+	short s[2 * 700]; float f[2 * 700]; long n = 0; size_t got; int block = 1;
+	struct djmt1_beats *b = djmt1_beats_new(), *idle = djmt1_beats_new();
+	struct djmt1_beats_state st;
+	while ((got = fread(s, 4, block, stdin)) > 0) {
+		for (size_t i = 0; i < 2 * got; i++) f[i] = s[i] / 32768.0f;
+		djmt1_beats_feed(b, f, (int)got); n += got; block = block * 7 % 691 + 1;
+		djmt1_beats_get(b, &st);
+		if (n / 48000 != (n - (long)got) / 48000) printf("%ld %d %d %.2f %.3f\n", n / 48000, st.hears, st.locked, st.bpm, st.beat);
+	}
+	djmt1_beats_get(idle, &st); printf("idle %d %d\n", st.hears, st.locked);
+	djmt1_beats_reset(b); djmt1_beats_get(b, &st); printf("reset %d\n", st.locked);
+	djmt1_beats_free(b); djmt1_beats_free(idle); return 0;
+}
+"""
+
+
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
+class Library(unittest.TestCase):
+    """djmt1_bpm.h: the same tempo and beats as the program, whatever the block sizes."""
+
+    def test_the_same_as_the_program(self):
+        cc = os.environ.get("CC", "cc")
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "driver.c")
+            with open(src, "w") as f:
+                f.write(DRIVER)
+            exe, prog = os.path.join(d, "driver"), os.path.join(d, "djmt1-bpm")
+            subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-DDJMT1_BPM_LIBRARY",
+                            "-I", os.path.dirname(SOURCE), "-o", exe, src, SOURCE, "-lm"], check=True)
+            subprocess.run([cc, "-O2", "-o", prog, SOURCE, "-lm"], check=True)
+            for bpm in (97.3, 128):
+                pcm = array.array("h", (v for x in drums(bpm, 25, start_beat=0.3) for v in [int(x * 32767)] * 2)).tobytes()
+                lib = subprocess.run([exe], input=pcm, stdout=subprocess.PIPE, check=True).stdout.decode().split("\n")
+                out = subprocess.run([prog, "--beats", "--channels", "2", "--format", "s16"], input=pcm,
+                                     stdout=subprocess.PIPE, check=True).stdout.decode().split("\n")
+                states = [l.split() for l in out if len(l.split()) == 5]
+                for l in lib[:len(states)]:
+                    sec, hears, locked, tempo, _ = l.split()
+                    self.assertEqual(states[int(sec) - 1][1] == "locked", locked == "1")
+                    self.assertEqual(states[int(sec) - 1][2], tempo)
+                    self.assertEqual(hears, "2")
+                beat, tempo = float(lib[len(states) - 1].split()[4]), float(lib[len(states) - 1].split()[3])
+                for t in [float(l.split()[2]) for l in out if " beat " in l][-6:]:
+                    off = (beat - t * RATE) * tempo / 60 / RATE
+                    self.assertLess(abs(off - round(off)) * 60000 / tempo, 1.0)
+                self.assertEqual(lib[len(states):len(states) + 2], ["idle 0 0", "reset 0"])
+
+
 if __name__ == "__main__":
     unittest.main()
