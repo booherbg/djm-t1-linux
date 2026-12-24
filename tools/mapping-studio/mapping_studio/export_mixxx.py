@@ -498,6 +498,11 @@ def build_script(profile, scripted, prefix, layer="base", hires=(),
                 out.append(f'    engine.setValue("{group}", "{key}",')
                 out.append(f'        engine.getValue("{group}", "{key}") ? 0 : 1);')
             elif target.get("cycle"):
+                if key == "beatjump_size":
+                    # SHIFT + the loop encoder's push: the length of a beatjump, which
+                    # there is none of on thru.
+                    out.extend(banks.thru_wax(profile, prefix, f'"{group}"', "loop", [
+                        f'{prefix}.waxPress("{group}", "loop", "wax_loop_last");']))
                 steps = ", ".join(repr(v) for v in target["cycle"])
                 out.append("    // Step to the next listed value, wrapping round. A value")
                 out.append("    // that is not in the list moves to the first one above it.")
@@ -519,13 +524,23 @@ def build_script(profile, scripted, prefix, layer="base", hires=(),
             out.append("    // A signed-relative encoder: 1 is one detent")
             out.append("    // clockwise, 127 one anticlockwise.")
             out.append("    var up = (value < 64);")
+            if key == "beatloop_size":
+                out.extend(banks.thru_wax(profile, prefix, f'"{group}"', "loop", [
+                    f'var beats = engine.getValue("{group}", "wax_loop_size") || 4;',
+                    "beats = up ? beats * 2 : beats / 2;",
+                    f'engine.setValue("{group}", "wax_loop_size", Math.max(1, Math.min(16, beats)));']))
             out.append(f'    var v = engine.getValue("{group}", "{key}") || {hi / 8};')
             out.append("    v = up ? v * 2 : v / 2;")
             out.append(f"    v = Math.max({lo}, Math.min({hi}, v));")
             out.append(f'    engine.setValue("{group}", "{key}", v);')
         elif binding.get("mode") == "relative" and target.get("relative_action") == "beatjump":
             size_key = target.get("size_key", "beatjump_size")
-            out.extend(banks.thru_guard(profile, prefix, f'"{group}"'))
+            out.extend(banks.thru_guard(profile, prefix, f'"{group}"', [
+                "// The record's beats, 2 ms a detent.",
+                f'if ({prefix}.wax("pads")) {{',
+                f'    engine.setValue("{group}", "wax_beats_nudge",',
+                "        2 * (value < 64 ? value : value - 128));",
+                "}"]))
             out.append("    // Each detent jumps by the deck's beatjump length, in the")
             out.append("    // direction turned; a fast turn reports several detents.")
             out.append("    var delta = (value < 64) ? value : value - 128;")

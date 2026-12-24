@@ -316,4 +316,70 @@ if (DJMT1.onThru) {
     check("with no track, TAP is the record's too", wrote(SKIN, "wax_tap_1").length === 1 && wrote(G, "bpm_tap").length === 0);
 }
 
+// ... and with the live-loop Mixxx and its switches on: they are for the record.
+if (DJMT1.wax) {
+    const WAX = "[Wax]";
+    engine.setValue(G, "track_loaded", 1);
+    engine.setValue(G, "passthrough", 1);
+    ["enabled", "loop", "pads"].forEach((k) => engine.setValue(WAX, k, 1));
+    engine.setValue(G, "wax_loop_size", 4);
+    const last = (k) => { const w = wrote(G, k); return w.length ? w[w.length - 1][2] : undefined; };
+    const toTrack = () => writes.filter((w) => w[0] === G && w[2] !== 0 && !/^(wax_|passthrough$)/.test(w[1])).map((w) => w[1]);
+    const fn = (re) => Object.keys(DJMT1).filter((f) => re.test(f) && typeof DJMT1[f] === "function");
+    const knob = fn(/^auto_loop_a(_base)?$/i), jump = fn(/^auto_loop_a.*shift$/i), push = fn(/^auto_loop_a_push.*shift$/i);
+    check("the loop encoder's functions are found (" + [knob, jump, push].join(" | ") + ")", knob.length && push.length);
+    writes.length = 0;
+    DJMT1.loopA(0, 0, 127, 0x90);
+    check("on thru the loop button loops the record", wrote(G, "wax_loop_from_here").map((w) => w[2]).join() === "1,0");
+    push.forEach((f) => { writes.length = 0; DJMT1[f](0, 0, 127, 0x90, G); check("... " + f + " what just played", wrote(G, "wax_loop_last").length === 2 && wrote(G, "beatjump_size").length === 0); });
+    writes.length = 0;
+    knob.forEach((f) => DJMT1[f](0, 0, 1, 0xB0, G));
+    check("... the knob its length", last("wax_loop_size") === 4 * Math.pow(2, knob.length) && wrote(G, "beatloop_size").length === 0);
+    for (let i = 0; i < 9; i++) { DJMT1[knob[0]](0, 0, 127, 0xB0, G); }
+    check("... down to 1 beat", last("wax_loop_size") === 1);
+    for (let i = 0; i < 9; i++) { DJMT1[knob[0]](0, 0, 1, 0xB0, G); }
+    check("... and up to 16", last("wax_loop_size") === 16);
+    writes.length = 0;
+    DJMT1.hotcuePress(0, 2, 127);
+    DJMT1.hotcuePress(0, 2, 0);
+    check("... hot cue 3 says this beat is three", wrote(G, "wax_count_set").map((w) => w[2]).join() === "3");
+    DJMT1.hotcueClear(0, 0, 127);
+    DJMT1.hotcueClear(0, 1, 127);
+    DJMT1.hotcueClear(0, 2, 127);
+    DJMT1.hotcueClear(0, 3, 127);
+    check("... SHIFT + 1, 2, 3 correct the beat", ["half", "halve", "double"].every((k) => wrote(G, "wax_beats_" + k).length === 2));
+    jump.forEach((f) => DJMT1[f](0, 0, 127, 0xB0, G));
+    check("... SHIFT + knob nudges it", !jump.length || last("wax_beats_nudge") === -2);
+    for (const n of [1, 2, 3, 4, 1]) {
+        engine.setValue(G, "wax_count", n);
+        check("... the lights count " + n, A.hotcues.every((note, p) => leds[note] === (p + 1 === n ? 0x7F : 0)));
+    }
+    check("... and nothing reaches the track (" + toTrack().join() + ")", toTrack().length === 0);
+
+    for (const off of ["loop", "pads", "enabled"]) {
+        ["enabled", "loop", "pads"].forEach((k) => engine.setValue(WAX, k, k === off ? 0 : 1));
+        writes.length = 0;
+        if (off !== "pads") {
+            DJMT1.loopA(0, 0, 127, 0x90);
+            check(off + " off: the loop button does nothing on thru", writes.length === 0);
+            push.forEach((f) => DJMT1[f](0, 0, 127, 0x90, G));
+            check("... SHIFT + push sets the beatjump, as before", wrote(G, "beatjump_size").length === push.length && wrote(G, "wax_loop_last").length === 0);
+        }
+        if (off !== "loop") {
+            writes.length = 0;
+            DJMT1.hotcuePress(0, 1, 127);
+            DJMT1.hotcueClear(0, 1, 127);
+            check(off + " off: the hot cues do nothing on thru", writes.length === 0);
+        }
+    }
+    engine.setValue(G, "hotcue_2_status", 1);
+    DJMT1.paintBank(0);
+    check("switched off, the lights show the hot cues as before", leds[A.hotcues[1]] === 0x7F);
+    engine.setValue(WAX, "enabled", 1);
+    engine.setValue(G, "passthrough", 0);
+    check("... and so they do off thru", leds[A.hotcues[1]] === 0x7F && leds[A.hotcues[0]] === (engine.getValue(G, "hotcue_1_status") > 0 ? 0x7F : 0));
+    engine.setValue(G, "passthrough", 0);
+    engine.setValue(G, "track_loaded", 0);
+}
+
 console.log(checks + " checks passed");

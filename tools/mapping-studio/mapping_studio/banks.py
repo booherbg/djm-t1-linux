@@ -236,14 +236,41 @@ def generate(profile, prefix):
         "    }",
         '    engine.makeConnection(d.group, "loop_enabled",',
         f"        function () {{ {prefix}.paintBank(i); }});",
+        *([] if not profile.data.get("thru_wax") else [
+            '    engine.makeConnection(d.group, "passthrough",',
+            f"        function () {{ {prefix}.paintBank(i); }});",
+            '    engine.makeConnection(d.group, "wax_count",',
+            f"        function () {{ {prefix}.paintCount(i); }});",
+        ]),
         f"    {prefix}.followBankControl(i);",
         "};",
         "",
+        *([] if not profile.data.get("thru_wax") else [
+            "// On thru the hot cue lights count the record's beats, 1 to 4. Returns",
+            "// whether they do.",
+            f"{prefix}.paintCount = function (i) {{",
+            f"    var d = {prefix}.BANKS[i];",
+            f'    if (!{prefix}.onThru(d.group) || !{prefix}.wax("pads")) {{',
+            "        return false;",
+            "    }",
+            '    var count = engine.getValue(d.group, "wax_count");',
+            "    for (var p = 0; p < d.hotcues.length; p++) {",
+            "        midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], count === p + 1 ? 0x7F : 0x00);",
+            "    }",
+            "    return true;",
+            "};",
+            "",
+        ]),
         f"{prefix}.paintBank = function (i) {{",
         f"    var d = {prefix}.BANKS[i];",
         f"    var base = {prefix}.bank[i] * d.perBank;",
         "    var status = 0x90 | d.channel;",
-        "    for (var p = 0; p < d.hotcues.length; p++) {",
+        *([] if not profile.data.get("thru_wax") else [
+            f"    if ({prefix}.paintCount(i)) {{",
+            "        base = -1;",
+            "    }",
+        ]),
+        "    for (var p = 0; p < d.hotcues.length" + (" && base >= 0" if profile.data.get("thru_wax") else "") + "; p++) {",
         '        var set = engine.getValue(d.group, "hotcue_" + (base + p + 1)',
         '            + "_status") > 0;',
         "        midi.sendShortMsg(status, d.hotcues[p], set ? 0x7F : 0x00);",
@@ -274,7 +301,11 @@ def generate(profile, prefix):
         "        }",
         "        return;",
         "    }",
-        *thru_guard(profile, prefix, "d.group"),
+        *thru_guard(profile, prefix, "d.group", [
+            "// This beat is number so and so.",
+            f'if ({prefix}.wax("pads")) {{',
+            '    engine.setValue(d.group, "wax_count_set", pad + 1);',
+            "}"]),
         f"    var n = {prefix}.bank[i] * d.perBank + pad + 1;",
         f"    {prefix}.hotcueHeld[i][pad] = n;",
         '    engine.setValue(d.group, "hotcue_" + n + "_activate", 1);',
@@ -285,7 +316,10 @@ def generate(profile, prefix):
         "        return;",
         "    }",
         f"    var d = {prefix}.BANKS[i];",
-        *thru_guard(profile, prefix, "d.group"),
+        *thru_guard(profile, prefix, "d.group", [
+            f"if (pad < {prefix}.WAX_FIXES.length) {{",
+            f'    {prefix}.waxPress(d.group, "pads", {prefix}.WAX_FIXES[pad]);',
+            "}"]),
         f"    var n = {prefix}.bank[i] * d.perBank + pad + 1;",
         '    engine.setValue(d.group, "hotcue_" + n + "_clear", 1);',
         "};",
@@ -707,12 +741,29 @@ def generate_gangs(profile, prefix):
     return out
 
 
-def thru_guard(profile, prefix, group):
+def thru_guard(profile, prefix, group, instead=()):
     """The lines that end a deck button's function while the deck is on thru, or
-    none if the profile does not ask for it (`thru_guard`). GROUP is JavaScript."""
+    none if the profile does not ask for it (`thru_guard`). GROUP is JavaScript.
+
+    With `thru_wax` in the profile the lines INSTEAD come first: what the button
+    does for the record that is playing."""
     if not profile.data.get("thru_guard"):
         return []
+    if not profile.data.get("thru_wax"):
+        instead = ()
     return [f"    if ({prefix}.onThru({group})) {{",
+            *("        " + line for line in instead),
+            "        return;",
+            "    }"]
+
+
+def thru_wax(profile, prefix, group, what, lines):
+    """Lines for a function that goes on as usual on thru, unless Mixxx can do
+    something with the record and WHAT ("loop", "pads") is switched on."""
+    if not (profile.data.get("thru_guard") and profile.data.get("thru_wax")):
+        return []
+    return [f'    if ({prefix}.onThru({group}) && {prefix}.wax("{what}")) {{',
+            *("        " + line for line in lines),
             "        return;",
             "    }"]
 
@@ -728,6 +779,27 @@ def generate_thru_guard(profile, prefix):
         '    return engine.getValue(group, "passthrough") > 0;',
         "};",
         "",
+        *([] if not profile.data.get("thru_wax") else [
+            "// What those buttons do instead, in a Mixxx that can loop a record that is",
+            "// playing and count its beats (docs/live-loop.md of the appliance). Each has",
+            "// its switch on the options page; without that Mixxx they all read 0.",
+            f"{prefix}.wax = function (what) {{",
+            '    return engine.getValue("[Wax]", "enabled") > 0',
+            '        && engine.getValue("[Wax]", what) > 0;',
+            "};",
+            "",
+            f"{prefix}.waxPress = function (group, what, key) {{",
+            f"    if ({prefix}.wax(what)) {{",
+            "        engine.setValue(group, key, 1);",
+            "        engine.setValue(group, key, 0);",
+            "    }",
+            "};",
+            "",
+            "// SHIFT + hot cue 1 to 3: the beat is half a beat over, twice too fast, twice",
+            "// too slow.",
+            f"{prefix}.WAX_FIXES = [\"wax_beats_half\", \"wax_beats_halve\", \"wax_beats_double\"];",
+            "",
+        ]),
     ]
 
 
@@ -752,7 +824,8 @@ def generate_loops(profile, prefix):
             "    if (value === 0) {",
             "        return;",
             "    }",
-            *thru_guard(profile, prefix, f'"{g}"'),
+            *thru_guard(profile, prefix, f'"{g}"',
+                        [f'{prefix}.waxPress("{g}", "loop", "wax_loop_from_here");']),
             f'    if (engine.getValue("{g}", "loop_enabled") > 0) {{',
             f'        engine.setValue("{g}", "reloop_toggle", 1);',
             "    } else {",
