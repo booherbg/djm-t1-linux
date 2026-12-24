@@ -72,10 +72,19 @@ since 10 ms before, summed over the bands, make an onset curve at 200 points
 a second.
 
 Once a second the curve's last 16 s (less, just after the music starts) are
-autocorrelated out to a lag of 4 s. A tempo's score is the autocorrelation at
-one, two, three... beats, averaged; the best-scoring tempo in the range is the
-estimate. The far lags are what make it precise: four seconds out, a 0.1%
-error in the beat length is 4 ms.
+autocorrelated out to a lag of 8 s. A tempo's score is the autocorrelation at
+one, two, three... beats out to 4 s, averaged, and that average averaged
+again with the autocorrelation at four and at eight beats: the bar. The
+best-scoring tempo in the range is the estimate. The far lags are what make
+it precise: four seconds out, a 0.1% error in the beat length is 4 ms.
+
+The bar is for broken beats. A breakbeat's kicks and snares do not fall the
+same from one beat to the next, so its curve repeats about as well after five
+quarters or three halves of a beat as after one, and the beats alone can make
+128 read as 102.4 or 146 as 97.3. It does repeat after four beats and after
+eight. The bar counts once the stretch is long enough to hold the lag of
+eight beats, from 8 s of music at 150 BPM to 16 s at 75: on less, those two
+lags are noise.
 
 - **Locking**: three estimates in a row within 1% of each other, each scoring
   0.20 or more, on at least 6 s of music. So the first reading comes about 7 s
@@ -89,7 +98,11 @@ error in the beat length is 4 ms.
   to listening. Three seconds of silence end it at once: the needle is up.
 - **Changing its mind**: a different tempo that scores a quarter better than
   the held one for five seconds takes over (a first lock on a misleading
-  intro, or the next record with no gap).
+  intro, or the next record with no gap). So does one that has been the best
+  fit of all for ten seconds, by however little: that is how a broken beat
+  gets from a first reading of two thirds of its tempo to its tempo once the
+  bars have been heard, 15 to 30 s in. The octave of the held tempo does not
+  count (a record pitched out of the range).
 - **Timecode**: a control record is a 1 kHz tone, left and right equally loud
   and a quarter cycle apart. A second in which 60% of the spectra are one tone
   between 250 Hz and 3 kHz, and the two channels are uncorrelated, is
@@ -102,53 +115,134 @@ error in the beat length is 4 ms.
 
 Measured on a Mac against the tempos Mixxx's analyser gave 117 files of dance,
 disco, rock and pop, the first two minutes of each played from the start. 60
-were used to set the thresholds, 57 kept back and run once at the end.
+were used to set the thresholds, 57 kept back and run once at the end. "Before"
+is the detector without the bar (the first version), on the same runs.
 
-| | tuning (60) | held out (57) |
-|---|---|---|
-| reading within 0.5 BPM of Mixxx (median of the last 30 locked seconds) | 54 (90%) | 46 (81%) |
-| the same, counting half and double as right | 54 (90%) | 49 (86%) |
-| locked seconds more than 0.5 BPM from Mixxx | 11.2% | 20.5% |
-| the same, half and double allowed | 11.2% | 16.2% |
-| locked seconds more than 2% from Mixxx, half and double allowed | 4.6% | 9.8% |
-| time to the first reading: median, 90th percentile, longest | 7 s, 20 s, 114 s | 7 s, 24 s, 65 s |
-| tracks with a reading within 12 s | 52 | 41 |
+| | tuning (60), before | now | held out (57), before | now |
+|---|---|---|---|---|
+| reading within 0.5 BPM of Mixxx (median of the last 30 locked seconds) | 54 (90%) | 54 (90%) | 46 (81%) | 48 (84%) |
+| the same, counting half and double as right | 54 (90%) | 54 (90%) | 49 (86%) | 51 (89%) |
+| locked seconds more than 0.5 BPM from Mixxx | 11.2% | 10.9% | 20.5% | 16.9% |
+| the same, half and double allowed | 11.2% | 10.9% | 16.2% | 12.6% |
+| locked seconds more than 2% from Mixxx, half and double allowed | 4.6% | 4.6% | 9.8% | 6.1% |
+| time to the first reading: median, 90th percentile, longest | 7, 20, 114 s | 7, 20, 101 s | 7, 24, 65 s | 7, 24, 65 s |
+| tracks with a reading within 12 s | 52 | 52 | 41 | 40 |
 
-Where the two disagreed, the tempo was measured a third way (the kick band's
-autocorrelation at 16 and 32 beats). Of the 11 held-out tracks not within 0.5:
+The two held-out tracks that gained are the two the first version had wrong
+for the whole two minutes: a 146 BPM psytrance track that read 97.36 (two
+thirds), now 146.0 from second 33, and a 128 BPM breakbeat track that read
+128 for half a minute and then 102.38 (four fifths), now 128.0 throughout.
+Both were known when the bar was added, so they are not an unseen test of it.
+Unseen: two more held-out tracks lost a wrong stretch (28 and 23 wrong
+seconds, now 8 and 0), and no track of either set has over five wrong seconds
+more than before.
+
+Where the reading and Mixxx still disagree, the tempo was measured a third
+way (the kick band's autocorrelation at 16 and 32 beats). Of the 9 held-out
+tracks not within 0.5:
 
 - 4 are Mixxx's error, by 0.8 to 5 BPM, on steady studio tracks (the third
   measure agrees with `djmt1-bpm` to 0.03 BPM);
 - 3 are the octave: Mixxx said 72, 72.5 and 152, the default range says 144,
   145 and 76;
 - 2 are live bands whose tempo in the first two minutes is not the average
-  over the whole track that Mixxx reports;
-- 2 are wrong here, for the whole two minutes: a 146 BPM psytrance track read
-  as 97.36 (two thirds) and a 128 BPM breakbeat track read as 102.38 (four
-  fifths).
+  over the whole track that Mixxx reports.
 
-So what fails: rhythms that repeat as strongly at three halves or five
-quarters of a beat as at the beat (dotted and broken-beat patterns, and
-intros made of them, where a first reading can be wrong until the drums come
-in); music in three; and anything played by a drummer reads as it is being
-played, a BPM or two around the figure on the sleeve. Long beatless intros
-get no reading until the beat arrives.
+### Broken beats
 
-Degraded to resemble a record (surface noise at -50 dBFS, three clicks a
-second, 0.2% wow once per 1.8 s, 12 dB down), the held-out set gives 47 of 57;
-30 dB down with noise at -62, 48; 6 dB up into clipping with noise at -45 and
-eight clicks a second, 46. A 4% pitch change a minute in was followed to
-within 0.5 BPM in a median of 3 s (up) and 4 s (down), 90% within 7 s, and by
-all 45 tracks that were right before it; the slowest took 41 s.
+The library has few, so the bar was worked out on synthetic ones: 19 drum
+patterns (four on the floor, syncopated kicks with ghost snares, two-step,
+half time, a snare off the back beat, kicks every five sixteenths, a 3-3-3-3-4
+bass, 12/8, dembow, electro, dropped kicks, three against four), each at 11
+tempos from 78 to 147, straight and swung with the hits 4 ms loose, 45 s
+each. A second set with other tempos (76.5 to 149), seeds, swing and
+looseness was run once at the end.
+
+| | first set (418), before | now | second set (418), before | now |
+|---|---|---|---|---|
+| right at the end (within 0.5 BPM; half time either octave) | 359 (86%) | 392 (94%) | 358 (86%) | 384 (92%) |
+| locked seconds more than 0.5 BPM off | 13.5% | 7.7% | 13.0% | 9.3% |
+| never a reading | 3 | 0 | 7 | 0 |
+| first reading: median, 90th percentile | 7, 8 s | 7, 9 s | 7, 8 s | 7, 8 s |
+
+Right in every run now: the broken beat with the snare off the back beat
+(before: 10 and 6 of 22, read at two thirds or four thirds), kicks every five
+sixteenths (15 and 16 of 22, read at four fifths), the sparse two-bar pattern
+and the one with snare rolls.
+
+What still fails, and what got worse:
+
+- **A line that never starts again with the bar.** A bass note every three
+  sixteenths under four on the floor, louder than the drums, reads four
+  thirds of the tempo (0 of 22 right; before 1 of 22), and a bass every five
+  sixteenths over a two-step reads four fifths in many runs (18 and 10 of 22
+  right, before 16 and 10). Such a record does repeat every three beats,
+  or five. The bar makes this worse where the line is quiet: three against
+  four now takes the reading when the line is within about 10 dB of the kick,
+  before within about 6 dB. No record of the 117 got worse for it.
+- **The first half minute of a broken beat** can still read two thirds or
+  four fifths, until the bars have been heard and the better tempo has led
+  for ten seconds.
+- Music in three; anything played by a drummer reads as it is being played, a
+  BPM or two around the figure on the sleeve; long beatless intros get no
+  reading until the beat arrives.
+
+For these there is the hint (below).
+
+### Worn records, the pitch fader, and what is not music
+
+Degraded to resemble a record, the held-out set gives, before and now:
+
+| | within 0.5 BPM | locked seconds over 0.5 off | over 2% off, octaves allowed |
+|---|---|---|---|
+| noise at -50 dBFS, three clicks a second, 0.2% wow once per 1.8 s, 12 dB down | 47, 48 of 57 | 20.2%, 17.1% | 9.3%, 6.1% |
+| 30 dB down, noise at -62, the same clicks and wow | 46, 48 | 19.8%, 16.3% | 8.8%, 5.4% |
+| 6 dB up into clipping, noise at -45, eight clicks a second | 46, 48 | 19.7%, 16.4% | 8.7%, 5.5% |
+
+Time to the first reading on those: median 7 s and 90th percentile 24, 32 and
+29 s before; 7 s and 24, 31 and 29 s now.
+
+A 4% pitch change a minute in (on a record 6 dB down with noise at -55, two
+clicks a second and the wow) was followed to within 0.5 BPM in a median of
+3 s up and 3 s down (before: 3 and 4), 90% within 7 s, by all 47 tracks that
+were right before it (before: 45); the slowest took 27 s up and 29 s down
+(before: 37 and 41).
 
 Ten minutes each of surface noise from -58 to -30 dBFS with up to 100 clicks a
 second, run-out grooves at 33 and 45, and a synthetic control record (clean,
-noisy, quiet, scratched, at 45) never locked. None of this has yet been run on
-the mixer itself with a real record: the levels, the phono stage's noise and a
-real control record are assumptions.
+noisy, quiet, scratched, at 45) never locked, before or now. None of this has
+yet been run on the mixer itself with a real record: the levels, the phono
+stage's noise and a real control record are assumptions.
 
-Cost: 0.9 s of CPU for 181 s of six-channel audio with music on both decks on
-an Apple M-series core, 0.5% of it. A Pi 5 core should need 1 to 2%.
+Cost: 0.47 s of CPU for 181 s of six-channel audio with music on both decks on
+an Apple M5 core, 0.26% of it; the first version took 0.79 s on the same core
+the same hour (0.44%), and 1.1% of a Pi 5 core. Twice the lags are computed
+now, eight sums side by side, which the compiler turns into vector
+instructions. That was not measured on the Pi.
+
+## A hint (the library)
+
+`djmt1_bpm.h` is the same detector as a library (compile `djmt1_bpm.c` with
+`-DDJMT1_BPM_LIBRARY`), for a program that has the sound already. It has one
+thing the program has not: `djmt1_beats_hint(b, bpm)`, for when the DJ knows
+better. From then on only tempos within 6% of the hint are looked for, also
+outside 75 to 150, until `djmt1_beats_reset()` or a hint of 0 (which keeps
+the tempo held and lets the search go free again).
+
+What was heard before the hint counts. With Mixxx's tempo given as a hint 20 s
+into each of the 57 held-out tracks, 52 had a tempo within 3 s (1 s in the
+median). Four got one 7 to 36 s later: three have no beat yet at 20 s, and one
+is a slow record whose hint was the double, 152. One has no reading in its
+first minute with or without a hint. Given before the music, it
+gives a tempo 4 s into the music in the median, when there is a beat by then.
+Every reading stayed within 6% of the hint, and 12% of the seconds were more
+than 0.5 BPM from it: the tracks where Mixxx's figure is off, which read as
+they do without a hint.
+
+A hint is believed: a steady 120 BPM record with a hint of 100 gets no tempo
+at all, and a broken beat with a hint at four fifths of its tempo reads four
+fifths. It does not make a tempo out of noise, a run-out groove or a control
+record (the material above, with hints of 100 and 128).
 
 ## Key
 
@@ -275,7 +369,8 @@ toms, a real control record, and the mixer itself with a real record.
 
 Cost, both decks, 181 s of six-channel audio on an Apple M5 core that was
 busy with other work: 1.47 s without `--key`, 1.75 s with (medians of six),
-so the key adds about 0.15% of that core to the tempo's 0.8%.
+so the key adds about 0.15% of that core to the tempo's 0.8% (measured before
+the tempo's autocorrelation was made cheaper).
 
 The tests in `tests/bpm/` (`tests/run-offline.sh --only bpm`) use synthetic
-drums, noise and timecode, no recordings.
+drums, broken beats, noise and timecode, no recordings.
