@@ -479,5 +479,95 @@ class Library(unittest.TestCase):
                 self.assertEqual(lib[len(states):len(states) + 2], ["idle 0 0", "reset 0"])
 
 
+HINTS = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "djmt1_bpm.h"
+int main(int argc, char **argv)     /* [second bpm]...: a hint at that second; -1 is a reset */
+{
+	short s[2 * 480]; float f[2 * 480]; long n = 0; int a;
+	struct djmt1_beats *b = djmt1_beats_new();
+	struct djmt1_beats_state st;
+	while (fread(s, 4, 480, stdin) == 480) {
+		for (int i = 0; i < 960; i++) f[i] = s[i] / 32768.0f;
+		for (a = 1; a + 1 < argc; a += 2)
+			if (atol(argv[a]) * 48000 == n) {
+				if (atof(argv[a + 1]) < 0) djmt1_beats_reset(b);
+				else djmt1_beats_hint(b, atof(argv[a + 1]));
+			}
+		djmt1_beats_feed(b, f, 480); n += 480;
+		djmt1_beats_get(b, &st);
+		if (n % 48000 == 0) printf("%d %.2f\n", st.locked, st.bpm);
+	}
+	djmt1_beats_free(b); return 0;
+}
+"""
+
+
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
+class Hint(unittest.TestCase):
+    """djmt1_beats_hint(): the DJ says about where the tempo is."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        src = os.path.join(cls.tmp.name, "hints.c")
+        with open(src, "w") as f:
+            f.write(HINTS)
+        cls.exe = os.path.join(cls.tmp.name, "hints")
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-DDJMT1_BPM_LIBRARY", "-I", os.path.dirname(SOURCE), "-o", cls.exe, src, SOURCE, "-lm"],
+                       check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_hints(self, mono, *hints):
+        """[bpm or None for each second], with hints (second, bpm) given on the way."""
+        out = subprocess.run([self.exe] + [str(v) for h in hints for v in h], input=s16(mono, mono),
+                             stdout=subprocess.PIPE, check=True).stdout.decode().split("\n")
+        return [float(l.split()[1]) if l.split()[0] == "1" else None for l in out if l]
+
+    def assert_reads(self, seconds, bpm, tol=0.3):
+        self.assertTrue(seconds)
+        for b in seconds:
+            self.assertIsNotNone(b, "no tempo")
+            self.assertAlmostEqual(b, bpm, delta=tol)
+
+    def test_outside_the_range_then_free_then_reset(self):
+        got = self.run_hints(drums(174.0, 45), (14, 174), (24, 0), (32, -1))
+        self.assert_reads(got[9:14], 87.0)          # by itself: the octave inside 75 to 150
+        self.assert_reads(got[17:24], 174.0)        # three seconds after the hint
+        self.assert_reads(got[24:32], 174.0)        # hint 0: the tempo held stays
+        self.assertIsNone(got[32])                  # reset: starts again, and by itself
+        self.assert_reads(got[41:], 87.0)
+
+    def test_corrects_a_wrong_reading(self):
+        # Three against four, loud: read as four thirds of the tempo.
+        audio = breaks("four", 96.0, 34, three=0.8)
+        self.assert_reads(self.run_hints(audio)[20:], 128.0)
+        got = self.run_hints(audio, (20, 96))
+        self.assert_reads(got[23:], 96.0)
+
+    def test_a_hint_near_enough(self):
+        # 5% off is still a hint; the tempo read is the record's, not the hint's.
+        self.assert_reads(self.run_hints(drums(160.0, 24), (10, 152))[13:], 160.0)
+
+    def test_given_before_the_music(self):
+        got = self.run_hints([0.0] * (3 * RATE) + breaks("broken", 128.0, 20), (1, 128))
+        self.assert_reads(got[8:], 128.0)           # five seconds into the music
+
+    def test_no_tempo_from_noise(self):
+        got = self.run_hints(noise(60, -45, crackle_per_s=6), (5, 128))
+        self.assertEqual(set(got), {None})
+
+    def test_no_tempo_far_from_the_hint(self):
+        # The hint is believed: a 100 BPM hint on a steady 120 gives nothing, not 120.
+        got = self.run_hints(drums(120.0, 30), (10, 100))
+        self.assert_reads(got[7:10], 120.0)
+        self.assertEqual(set(got[11:]), {None})
+
+
 if __name__ == "__main__":
     unittest.main()

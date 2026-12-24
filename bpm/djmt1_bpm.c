@@ -78,6 +78,8 @@
 #define BAR_GAIN 1.0            /* what 4 and 8 beats count for, against all of those together */
 #define BAR_FADE 0.2            /* they come in over this part of the lags there are */
 #define ALT_SLOW 10             /* s another tempo fits best before it takes over */
+#define HINT_SPAN 0.06          /* a hint: look within this fraction of it */
+#define HINT_MIN (3 * FPS)      /* and lock on a stretch this short */
 #define TRACK_SPAN 0.08         /* locked: follow within this fraction */
 #define TONE_BIN_LO 11          /* a control record's carrier: 250 Hz... */
 #define TONE_BIN_HI 128         /* ...to 3 kHz (1 kHz at 33 rpm, 0% pitch) */
@@ -143,6 +145,7 @@ struct deck {
 	double cand_score[3];
 	int shift_run, alt_run, alt_clear;
 	double alt_bpm;
+	double hint;            /* the tempo is near this, says the DJ; 0: not said */
 	/* beats: positions are frames of the onset curve, where a hit peaks */
 	int phased;
 	double next_beat, told_beat;
@@ -617,11 +620,13 @@ static void deck_track(struct deck *d, const struct config *cfg)
 	SCRATCH float r[LAG_MAX + 1], rs[LAG_MAX + 1];
 	struct estimate free_e, trk, sh;
 	double now = 0;         /* how well the last five seconds fit the tempo held */
+	double range_lo = d->hint > 0 ? d->hint * (1 - HINT_SPAN) : cfg->bpm_lo;
+	double range_hi = d->hint > 0 ? d->hint * (1 + HINT_SPAN) : cfg->bpm_hi;
 	long have = d->odf_count - d->odf_from;
 	int n, lmax;
 
 	n = have > WIN_LONG ? WIN_LONG : (int)have;
-	if (n < WIN_SHORT) {
+	if (n < (d->hint > 0 ? HINT_MIN : WIN_SHORT)) {
 		d->conf = 0;
 		return;
 	}
@@ -630,7 +635,7 @@ static void deck_track(struct deck *d, const struct config *cfg)
 		free_e.bpm = 0;
 		free_e.score = 0;
 	} else {
-		free_e = comb_search(r, lmax, cfg->bpm_lo, cfg->bpm_hi);
+		free_e = comb_search(r, lmax, range_lo, range_hi);
 	}
 	d->cand[2] = d->cand[1]; d->cand_score[2] = d->cand_score[1];
 	d->cand[1] = d->cand[0]; d->cand_score[1] = d->cand_score[0];
@@ -638,10 +643,11 @@ static void deck_track(struct deck *d, const struct config *cfg)
 
 	if (!d->locked) {
 		d->conf = score_conf(free_e.score);
-		if (n >= WIN_MIN && free_e.score >= SCORE_LOCK &&
-		    d->cand_score[1] >= SCORE_LOCK && d->cand_score[2] >= SCORE_LOCK &&
+		/* With a hint there is little left to get wrong: twice running will do. */
+		if (free_e.score >= SCORE_LOCK && d->cand_score[1] >= SCORE_LOCK &&
 		    close_to(d->cand[1], free_e.bpm, 0.01) &&
-		    close_to(d->cand[2], free_e.bpm, 0.01)) {
+		    (d->hint > 0 || (n >= WIN_MIN && d->cand_score[2] >= SCORE_LOCK &&
+				     close_to(d->cand[2], free_e.bpm, 0.01)))) {
 			d->locked = 1;
 			d->bpm = free_e.bpm;
 			d->hold = 0;
@@ -658,6 +664,10 @@ static void deck_track(struct deck *d, const struct config *cfg)
 		int lt = nt / 2 > LAG_MAX ? LAG_MAX : nt / 2;
 		double lo = d->bpm * (1 - TRACK_SPAN), hi = d->bpm * (1 + TRACK_SPAN);
 
+		if (d->hint > 0) {
+			lo = lo < range_lo ? range_lo : lo;
+			hi = hi > range_hi ? range_hi : hi;
+		}
 		trk.bpm = d->bpm;
 		trk.score = 0;
 		if (nt == n && free_e.bpm > 0)
@@ -833,6 +843,28 @@ void djmt1_beats_reset(struct djmt1_beats *b)
 	deck_forget(&b->deck);
 	b->deck.tc_run = 0;
 	b->deck.conf = 0;
+	b->deck.hint = 0;
+}
+
+void djmt1_beats_hint(struct djmt1_beats *b, double bpm)
+{
+	struct deck *d = &b->deck;
+
+	if (!(bpm > 0)) {
+		d->hint = 0;            /* the tempo held stays; the search is free again */
+		return;
+	}
+	d->hint = bpm < 30 ? 30 : bpm > 300 ? 300 : bpm;
+	if (d->locked && close_to(d->bpm, d->hint, HINT_SPAN))
+		return;
+	/* Start again, but on what has been heard: deck_forget() would drop that. */
+	d->locked = 0;
+	d->hold = 0;
+	d->shift_run = d->alt_run = d->alt_clear = 0;
+	d->cand[0] = d->cand[1] = d->cand[2] = 0;
+	d->phased = 0;
+	d->jump_run = 0;
+	d->conf = 0;
 }
 
 void djmt1_beats_feed(struct djmt1_beats *b, const float *stereo, int frames)
