@@ -31,6 +31,16 @@ struct djmt1_beats;
 struct djmt1_beats *djmt1_beats_new(void);
 void djmt1_beats_free(struct djmt1_beats *b);
 void djmt1_beats_reset(struct djmt1_beats *b);  /* forget the tempo; frames count on */
+/*
+ * The DJ says the tempo is about BPM (the detector had it wrong, or had none):
+ * from now on only tempos within 6% of that are looked for, also outside the
+ * 75 to 150 it reads by itself. What has been heard already counts, so with
+ * five seconds of music behind it the tempo is there within two or three
+ * seconds. Until djmt1_beats_reset(), or a hint of 0, which lets the search
+ * go free again and keeps the tempo held. A record with no tempo near the
+ * hint gets none at all: reset, or hint 0, when the record changes.
+ */
+void djmt1_beats_hint(struct djmt1_beats *b, double bpm);
 void djmt1_beats_feed(struct djmt1_beats *b, const float *stereo, int frames);
 void djmt1_beats_get(const struct djmt1_beats *b, struct djmt1_beats_state *state);
 

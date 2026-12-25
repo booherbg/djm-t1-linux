@@ -35,10 +35,11 @@
 // How: each deck is mixed to mono, decimated to 12 kHz, and turned into an
 // onset curve at 200 frames a second (a log-spectral flux over 17 bands). The
 // tempo is the lag at which that curve's autocorrelation, summed over the
-// lag's multiples out to four seconds, is highest. That gives a tempo only up
-// to a factor of two, three halves and so on; the factor of two is settled by
-// --range, one octave wide by default (75:150), so that every tempo has exactly
-// one reading in it: a 174 BPM record reads 87.00. See README.md.
+// lag's multiples out to four seconds and again at four and eight beats (the
+// bar: what a broken beat repeats at), is highest. That gives a tempo only up
+// to a factor of two; the factor of two is settled by --range, one octave wide
+// by default (75:150), so that every tempo has exactly one reading in it: a
+// 174 BPM record reads 87.00. See README.md.
 //
 // C11 and libm, nothing else. Build: cc -O2 -o djmt1-bpm djmt1_bpm.c -lm
 // With -DDJMT1_BPM_LIBRARY it is the library of djmt1_bpm.h instead of a program.
@@ -72,7 +73,15 @@
 #define WIN_LONG (16 * FPS)     /* longest stretch analysed */
 #define WIN_SHORT (5 * FPS)     /* the stretch that notices a pitch change */
 #define WIN_MIN (6 * FPS)       /* shortest stretch that may lock */
-#define LAG_MAX (4 * FPS)       /* autocorrelation lags, at most */
+#define LAG_MAX (8 * FPS)       /* autocorrelation lags, at most: 8 beats at 75 BPM, and some */
+#define COMB_MAX (4 * FPS)      /* every beat counts out to here */
+#define BAR_GAIN 1.0            /* what 4 and 8 beats count for, against all of those together */
+#define BAR_FADE 0.2            /* they come in over this part of the lags there are */
+#define ALT_SLOW 10             /* s another tempo fits best before it takes over */
+#define RIVALS 6                /* the parts of a tempo it gets taken for */
+#define LEDGER 40.0             /* s for which it counts that it fitted better than they did */
+#define HINT_SPAN 0.06          /* a hint: look within this fraction of it */
+#define HINT_MIN (3 * FPS)      /* and lock on a stretch this short */
 #define TRACK_SPAN 0.08         /* locked: follow within this fraction */
 #define TONE_BIN_LO 11          /* a control record's carrier: 250 Hz... */
 #define TONE_BIN_HI 128         /* ...to 3 kHz (1 kHz at 33 rpm, 0% pitch) */
@@ -136,8 +145,10 @@ struct deck {
 	long anchor;            /* locked: analyse from this frame on */
 	double cand[3];         /* the last free estimates, newest first */
 	double cand_score[3];
-	int shift_run, alt_run;
+	int shift_run, alt_run, alt_clear;
 	double alt_bpm;
+	double ledger[RIVALS];  /* locked: how much better the tempo held has fitted, summed */
+	double hint;            /* the tempo is near this, says the DJ; 0: not said */
 	/* beats: positions are frames of the onset curve, where a hit peaks */
 	int phased;
 	double next_beat, told_beat;
@@ -383,11 +394,20 @@ static int odf_autocorr(const struct deck *d, int n, int lmax, float *r)
 		return 0;
 	r[0] = 1;
 	for (l = 1; l <= lmax; l++) {
+		/* Eight sums side by side: this loop is most of what a second costs. */
+		float a[8] = { 0 };
+		const float *z = y + l;
+		int m = n - l, k;
 		double acc = 0;
 
-		for (i = 0; i + l < n; i++)
-			acc += y[i] * y[i + l];
-		r[l] = (float)(acc / (n - l) / r0);
+		for (i = 0; i + 8 <= m; i += 8)
+			for (k = 0; k < 8; k++)
+				a[k] += y[i + k] * z[i + k];
+		for (; i < m; i++)
+			acc += y[i] * z[i];
+		for (k = 0; k < 8; k++)
+			acc += a[k];
+		r[l] = (float)(acc / m / r0);
 	}
 	return 1;
 }
@@ -408,22 +428,41 @@ static double lag_value(const float *r, int lmax, double lag)
 
 /*
  * How well a beat of this length fits: the autocorrelation at one, two,
- * three... beats, averaged, the far lags fading out so that the count of
- * multiples does not jump as the beat length changes.
+ * three... beats out to four seconds, averaged, the far lags fading out so
+ * that the count of multiples does not jump as the beat length changes.
+ *
+ * Then the bar. A broken beat hardly repeats from one beat to the next, and as
+ * well at five quarters or three halves of a beat as at one; but it does
+ * repeat after four beats and after eight. Those two lags count again, as much
+ * as all the others together, once the stretch is long enough to have the lag
+ * of eight beats (so a first reading, on six or seven seconds, is made without
+ * them: on so little the two lags are noise, and sent some records to two
+ * thirds of their tempo).
  */
 static double comb(const float *r, int lmax, double bpm)
 {
-	double period = 60.0 * FPS / bpm, sum = 0, wsum = 0, lag;
-	const double fade = 0.6 * lmax;
+	double period = 60.0 * FPS / bpm, sum = 0, wsum = 0, bar, lag;
+	const int span = lmax > COMB_MAX ? COMB_MAX : lmax;
+	const double fade = 0.6 * span;
 
-	for (lag = period; lag < lmax - 2; lag += period) {
-		double w = lag < fade ? 1 : 0.5 + 0.5 * cos(acos(-1.0) * (lag - fade) / (lmax - fade));
-
+	for (lag = period; lag < span - 2; lag += period) {
+		double w = lag < fade ? 1 : 0.5 + 0.5 * cos(acos(-1.0) * (lag - fade) / (span - fade));
 
 		sum += w * lag_value(r, lmax, lag);
 		wsum += w;
 	}
-	return wsum > 0 ? sum / wsum : 0;
+	if (wsum <= 0)
+		return 0;
+	sum /= wsum;
+	bar = (lmax - 2 - 8 * period) / (BAR_FADE * lmax);
+	if (bar > 0) {
+		if (bar > 1)
+			bar = 1;
+		bar *= BAR_GAIN;
+		sum = (sum + bar * 0.5 * (lag_value(r, lmax, 4 * period) + lag_value(r, lmax, 8 * period))) /
+		      (1 + bar);
+	}
+	return sum;
 }
 
 /*
@@ -459,11 +498,52 @@ static struct estimate comb_search(const float *r, int lmax, double lo, double h
 	return e;
 }
 
+static const double rival[RIVALS] = { 2.0 / 3, 3.0 / 4, 4.0 / 5, 5.0 / 4, 4.0 / 3, 3.0 / 2 };
+
+/* The best fit within half a percent of BPM. */
+static double comb_near(const float *r, int lmax, double bpm)
+{
+	double best = -1, s;
+	int k;
+
+	for (k = -5; k <= 5; k++) {
+		s = comb(r, lmax, bpm * (1 + 0.001 * k));
+		if (s > best)
+			best = s;
+	}
+	return best;
+}
+
+/*
+ * A beat and two thirds of it, or four fifths, often fit about equally, and a
+ * passage where the other is a little ahead says nothing against a minute in
+ * which it was behind. So that is kept count of, once the bars can be heard.
+ */
+static void ledger_add(struct deck *d, const float *r, int lmax)
+{
+	double held = comb_near(r, lmax, d->bpm);
+	int i;
+
+	for (i = 0; i < RIVALS; i++)
+		d->ledger[i] += held - comb_near(r, lmax, d->bpm * rival[i]) - d->ledger[i] / LEDGER;
+}
+
+/* Whether the tempo held is still owed more than another one has shown. */
+static int ledger_holds(const struct deck *d, double bpm)
+{
+	int i;
+
+	for (i = 0; i < RIVALS; i++)
+		if (fabs(bpm / (d->bpm * rival[i]) - 1) < 0.02)
+			return d->ledger[i] > 0;
+	return 0;
+}
+
 static void deck_forget(struct deck *d)
 {
 	d->locked = 0;
 	d->hold = 0;
-	d->shift_run = d->alt_run = 0;
+	d->shift_run = d->alt_run = d->alt_clear = 0;
 	d->cand[0] = d->cand[1] = d->cand[2] = 0;
 	d->odf_from = d->odf_count;
 	d->phased = 0;
@@ -584,11 +664,13 @@ static void deck_track(struct deck *d, const struct config *cfg)
 	SCRATCH float r[LAG_MAX + 1], rs[LAG_MAX + 1];
 	struct estimate free_e, trk, sh;
 	double now = 0;         /* how well the last five seconds fit the tempo held */
+	double range_lo = d->hint > 0 ? d->hint * (1 - HINT_SPAN) : cfg->bpm_lo;
+	double range_hi = d->hint > 0 ? d->hint * (1 + HINT_SPAN) : cfg->bpm_hi;
 	long have = d->odf_count - d->odf_from;
 	int n, lmax;
 
 	n = have > WIN_LONG ? WIN_LONG : (int)have;
-	if (n < WIN_SHORT) {
+	if (n < (d->hint > 0 ? HINT_MIN : WIN_SHORT)) {
 		d->conf = 0;
 		return;
 	}
@@ -597,7 +679,7 @@ static void deck_track(struct deck *d, const struct config *cfg)
 		free_e.bpm = 0;
 		free_e.score = 0;
 	} else {
-		free_e = comb_search(r, lmax, cfg->bpm_lo, cfg->bpm_hi);
+		free_e = comb_search(r, lmax, range_lo, range_hi);
 	}
 	d->cand[2] = d->cand[1]; d->cand_score[2] = d->cand_score[1];
 	d->cand[1] = d->cand[0]; d->cand_score[1] = d->cand_score[0];
@@ -605,15 +687,17 @@ static void deck_track(struct deck *d, const struct config *cfg)
 
 	if (!d->locked) {
 		d->conf = score_conf(free_e.score);
-		if (n >= WIN_MIN && free_e.score >= SCORE_LOCK &&
-		    d->cand_score[1] >= SCORE_LOCK && d->cand_score[2] >= SCORE_LOCK &&
+		/* With a hint there is little left to get wrong: twice running will do. */
+		if (free_e.score >= SCORE_LOCK && d->cand_score[1] >= SCORE_LOCK &&
 		    close_to(d->cand[1], free_e.bpm, 0.01) &&
-		    close_to(d->cand[2], free_e.bpm, 0.01)) {
+		    (d->hint > 0 || (n >= WIN_MIN && d->cand_score[2] >= SCORE_LOCK &&
+				     close_to(d->cand[2], free_e.bpm, 0.01)))) {
 			d->locked = 1;
 			d->bpm = free_e.bpm;
 			d->hold = 0;
 			d->anchor = d->odf_from;
-			d->shift_run = d->alt_run = 0;
+			d->shift_run = d->alt_run = d->alt_clear = 0;
+			memset(d->ledger, 0, sizeof(d->ledger));
 		}
 		return;
 	}
@@ -625,6 +709,10 @@ static void deck_track(struct deck *d, const struct config *cfg)
 		int lt = nt / 2 > LAG_MAX ? LAG_MAX : nt / 2;
 		double lo = d->bpm * (1 - TRACK_SPAN), hi = d->bpm * (1 + TRACK_SPAN);
 
+		if (d->hint > 0) {
+			lo = lo < range_lo ? range_lo : lo;
+			hi = hi > range_hi ? range_hi : hi;
+		}
 		trk.bpm = d->bpm;
 		trk.score = 0;
 		if (nt == n && free_e.bpm > 0)
@@ -675,23 +763,34 @@ static void deck_track(struct deck *d, const struct config *cfg)
 
 	/*
 	 * A different tempo altogether (another record with no gap, or a
-	 * first lock on a misleading intro): move to it once it has stood
-	 * for five seconds and fits clearly better than the one held.
+	 * first lock on a misleading intro): move to it once it has fitted
+	 * clearly better than the one held for five seconds, or has been the
+	 * best fit of all for ten. The second is how a broken beat gets from
+	 * a first reading at two thirds or four fifths to its tempo, once
+	 * the bars have been heard: the two fit about equally. The same ten
+	 * seconds are not enough against a tempo that has long fitted better.
 	 */
+	if (n == WIN_LONG && free_e.bpm > 0)
+		ledger_add(d, r, lmax);
 	if (free_e.score >= SCORE_LOCK && !close_to(free_e.bpm, d->bpm, 0.04) &&
-	    free_e.score > 1.25 * trk.score &&
 	    (d->alt_run == 0 || close_to(free_e.bpm, d->alt_bpm, 0.01))) {
 		if (d->alt_run == 0)
 			d->alt_bpm = free_e.bpm;
-		if (++d->alt_run >= 5) {
+		d->alt_run++;
+		d->alt_clear = free_e.score > 1.25 * trk.score ? d->alt_clear + 1 : 0;
+		/* Not to the octave below a record pitched out of the range, though. */
+		if (d->alt_clear >= 5 ||
+		    (d->alt_run >= ALT_SLOW && !close_to(2 * free_e.bpm, d->bpm, 0.04) &&
+		     !close_to(free_e.bpm, 2 * d->bpm, 0.04) && !ledger_holds(d, free_e.bpm))) {
 			d->bpm = free_e.bpm;
 			d->conf = score_conf(free_e.score);
 			d->anchor = d->odf_count - (n < 8 * FPS ? n : 8 * FPS);
 			d->hold = 0;
-			d->alt_run = d->shift_run = 0;
+			d->alt_run = d->alt_clear = d->shift_run = 0;
+			memset(d->ledger, 0, sizeof(d->ledger));
 		}
 	} else {
-		d->alt_run = 0;
+		d->alt_run = d->alt_clear = 0;
 	}
 }
 
@@ -793,6 +892,28 @@ void djmt1_beats_reset(struct djmt1_beats *b)
 	deck_forget(&b->deck);
 	b->deck.tc_run = 0;
 	b->deck.conf = 0;
+	b->deck.hint = 0;
+}
+
+void djmt1_beats_hint(struct djmt1_beats *b, double bpm)
+{
+	struct deck *d = &b->deck;
+
+	if (!(bpm > 0)) {
+		d->hint = 0;            /* the tempo held stays; the search is free again */
+		return;
+	}
+	d->hint = bpm < 30 ? 30 : bpm > 300 ? 300 : bpm;
+	if (d->locked && close_to(d->bpm, d->hint, HINT_SPAN))
+		return;
+	/* Start again, but on what has been heard: deck_forget() would drop that. */
+	d->locked = 0;
+	d->hold = 0;
+	d->shift_run = d->alt_run = d->alt_clear = 0;
+	d->cand[0] = d->cand[1] = d->cand[2] = 0;
+	d->phased = 0;
+	d->jump_run = 0;
+	d->conf = 0;
 }
 
 void djmt1_beats_feed(struct djmt1_beats *b, const float *stereo, int frames)

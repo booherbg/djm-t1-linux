@@ -66,6 +66,57 @@ def drums(bpm, seconds, level_db=-12.0, start_beat=0.0, seed=1):
     return [v * g for v in out]
 
 
+# Broken beats, a bar of four beats to a line: x a hit, o a soft one. 16 steps are
+# sixteenths, 12 are triplets. Lines are kick, snare, hat, bass; a list of bars repeats.
+BREAKS = {
+    # the snare off the back beat, and the second bar different (broken beat, "bruk")
+    "broken": [("x..x......x.....", "......x.....x...", "x.x.x.x.x.x.x.x.", "x..x......x....."),
+               ("x..x.....x......", "......x..o...x..", "x.x.x.x.x.x.x.x.", "x..x.....x......")],
+    # kick and bass every five sixteenths under a back beat: five quarters of a beat repeat too
+    "fives": [("x....x....x.....", "....x.......x...", "..x...x...x...x.", "x....x....x....x"),
+              ("x....x....x.....", "....x..o....x..o", "..x...x...x...x.", "x....x....x....x")],
+    # syncopated kicks, ghost snares
+    "ghosts": [("x.x.......xx....", "....x..o.o..x..o", "x.x.x.x.x.x.x.x.", "x.........x....."),
+               ("x.x.......x.....", "....x..o.o..o.x.", "x.x.x.x.x.x.x.x.", "x.........x.....")],
+    "half time": [("x.........o.....", "........x.......", "x.x.x.x.x.x.x.x.", "x.....x.........")],
+    "12/8": [("x.....x.....", "...x.....x..", "xoxxoxxoxxox", "x.....x....x")],
+    "four": [("x...x...x...x...", "....x.......x...", "..x...x...x...x.", "x.......x.......")],
+}
+
+
+def breaks(name, bpm, seconds, level_db=-12.0, swing=0.0, drop=0.0, three=0.0, seed=1):
+    """A pattern of BREAKS as mono floats. SWING delays every second sixteenth (in
+    sixteenths), DROP is the share of kicks left out, and THREE the gain of a bass
+    note every three sixteenths that runs on across the bars (three against four)."""
+    rng = random.Random(seed)
+    hits = (_burst(0.18, 55, 0.05, rng), _burst(0.12, 0, 0.03, rng), _burst(0.04, 0, 0.008, rng),
+            _burst(0.16, 82.4, 0.08, rng))
+    gains = (0.6, 0.35, 0.2, 0.3)
+    n = int(seconds * RATE)
+    out = [0.0] * n
+    bar = 4 * 60.0 * RATE / bpm
+    start = rng.random() * 0.4 * RATE
+
+    def add(at, hit, gain):
+        at = int(round(at))
+        for i, v in enumerate(hit[:max(0, n - at)]):
+            out[at + i] += gain * v
+
+    for k in range(int((n - start) / bar) + 1):
+        for lane, (hit, gain) in zip(BREAKS[name][k % len(BREAKS[name])], zip(hits, gains)):
+            for step, c in enumerate(lane):
+                if c == "." or (hit is hits[0] and rng.random() < drop):
+                    continue
+                at = step / len(lane) + (swing / 16 if len(lane) == 16 and step % 2 else 0)
+                add(start + (k + at) * bar, hit, gain * (0.4 if c == "o" else 1.0) * (0.8 + 0.4 * rng.random()))
+    if three:
+        for k in range(int((n - start) / (bar * 3 / 16)) + 1):
+            add(start + k * bar * 3 / 16, hits[3], three)
+            add(start + k * bar * 3 / 16, hits[2], three)
+    g = db(level_db) / 0.6
+    return [v * g for v in out]
+
+
 def pad(seconds, level_db=-18.0):
     """A held chord: music with no beat in it."""
     n = int(seconds * RATE)
@@ -195,6 +246,32 @@ class Detector(unittest.TestCase):
             with self.subTest(bpm=bpm):
                 self.assert_tempo(self.stereo(drums(bpm, 25)), bpm)
 
+    def assert_settles(self, lines, bpm, by=30, lock_by=12, tol=0.3):
+        """A reading by LOCK_BY seconds, and the right one from BY seconds on:
+        the first may be wrong until the bars have been heard."""
+        states = [s for s, _, _, _ in lines]
+        self.assertIn("locked", states, "never locked")
+        self.assertLessEqual(states.index("locked") + 1, lock_by, "locked late")
+        for i, (s, b, _, _) in enumerate(lines[by:]):
+            self.assertEqual(s, "locked", "second %d" % (by + i + 1))
+            self.assertAlmostEqual(b, bpm, delta=tol, msg="second %d" % (by + i + 1))
+
+    def test_broken_beats(self):
+        # The first two read two thirds or four fifths of their tempo before the
+        # bar counted (85.1 and 100.0).
+        for name, bpm, how in (("broken", 128.0, {}), ("fives", 125.0, {}),
+                               ("ghosts", 133.0, {"swing": 0.15}), ("half time", 140.0, {}),
+                               ("12/8", 110.0, {}), ("four", 122.0, {"drop": 0.35}),
+                               ("four", 96.0, {"three": 0.15})):
+            with self.subTest(pattern=name, bpm=bpm):
+                self.assert_settles(self.stereo(breaks(name, bpm, 40, **how)), bpm)
+
+    def test_a_long_held_tempo_outlasts_a_doubtful_passage(self):
+        # After a minute a bass line of three against four comes in: four thirds fits a
+        # little better from then on, and would have taken over after some 20 s.
+        audio = breaks("four", 96.0, 60) + breaks("four", 96.0, 25, three=0.25)
+        self.assert_tempo(self.stereo(audio), 96.0)
+
     def test_quiet_noisy_record(self):
         audio = mix(drums(126.0, 25, level_db=-36), noise(25, -62, crackle_per_s=2))
         self.assert_tempo(self.stereo(audio), 126.0)
@@ -216,6 +293,13 @@ class Detector(unittest.TestCase):
         self.assert_tempo(lines[:20], 124.0)
         self.assert_tempo(lines[27:], 124.0 * 1.04, lock_by=1, tol=0.5)
         self.assertEqual({s for s, _, _, _ in lines[20:27]} - {"locked", "listening"}, set())
+
+    def test_follows_across_the_edge_of_the_range(self):
+        # 148 BPM pitched up 4% reads 153.92, not its octave inside 75 to 150.
+        audio = drums(148.0, 20) + drums(148.0 * 1.04, 30, seed=5)
+        lines = self.stereo(audio)
+        self.assert_tempo(lines[:20], 148.0)
+        self.assert_tempo(lines[27:], 148.0 * 1.04, lock_by=1, tol=0.5)
 
     def test_holds_through_a_breakdown(self):
         audio = drums(128.0, 20) + pad(12) + drums(128.0, 15, seed=7)
@@ -399,6 +483,96 @@ class Library(unittest.TestCase):
                     off = (beat - t * RATE) * tempo / 60 / RATE
                     self.assertLess(abs(off - round(off)) * 60000 / tempo, 1.0)
                 self.assertEqual(lib[len(states):len(states) + 2], ["idle 0 0", "reset 0"])
+
+
+HINTS = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "djmt1_bpm.h"
+int main(int argc, char **argv)     /* [second bpm]...: a hint at that second; -1 is a reset */
+{
+	short s[2 * 480]; float f[2 * 480]; long n = 0; int a;
+	struct djmt1_beats *b = djmt1_beats_new();
+	struct djmt1_beats_state st;
+	while (fread(s, 4, 480, stdin) == 480) {
+		for (int i = 0; i < 960; i++) f[i] = s[i] / 32768.0f;
+		for (a = 1; a + 1 < argc; a += 2)
+			if (atol(argv[a]) * 48000 == n) {
+				if (atof(argv[a + 1]) < 0) djmt1_beats_reset(b);
+				else djmt1_beats_hint(b, atof(argv[a + 1]));
+			}
+		djmt1_beats_feed(b, f, 480); n += 480;
+		djmt1_beats_get(b, &st);
+		if (n % 48000 == 0) printf("%d %.2f\n", st.locked, st.bpm);
+	}
+	djmt1_beats_free(b); return 0;
+}
+"""
+
+
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
+class Hint(unittest.TestCase):
+    """djmt1_beats_hint(): the DJ says about where the tempo is."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        src = os.path.join(cls.tmp.name, "hints.c")
+        with open(src, "w") as f:
+            f.write(HINTS)
+        cls.exe = os.path.join(cls.tmp.name, "hints")
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-DDJMT1_BPM_LIBRARY", "-I", os.path.dirname(SOURCE), "-o", cls.exe, src, SOURCE, "-lm"],
+                       check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_hints(self, mono, *hints):
+        """[bpm or None for each second], with hints (second, bpm) given on the way."""
+        out = subprocess.run([self.exe] + [str(v) for h in hints for v in h], input=s16(mono, mono),
+                             stdout=subprocess.PIPE, check=True).stdout.decode().split("\n")
+        return [float(l.split()[1]) if l.split()[0] == "1" else None for l in out if l]
+
+    def assert_reads(self, seconds, bpm, tol=0.3):
+        self.assertTrue(seconds)
+        for b in seconds:
+            self.assertIsNotNone(b, "no tempo")
+            self.assertAlmostEqual(b, bpm, delta=tol)
+
+    def test_outside_the_range_then_free_then_reset(self):
+        got = self.run_hints(drums(174.0, 45), (14, 174), (24, 0), (32, -1))
+        self.assert_reads(got[9:14], 87.0)          # by itself: the octave inside 75 to 150
+        self.assert_reads(got[17:24], 174.0)        # three seconds after the hint
+        self.assert_reads(got[24:32], 174.0)        # hint 0: the tempo held stays
+        self.assertIsNone(got[32])                  # reset: starts again, and by itself
+        self.assert_reads(got[41:], 87.0)
+
+    def test_corrects_a_wrong_reading(self):
+        # Three against four, loud: read as four thirds of the tempo.
+        audio = breaks("four", 96.0, 34, three=0.8)
+        self.assert_reads(self.run_hints(audio)[20:], 128.0)
+        got = self.run_hints(audio, (20, 96))
+        self.assert_reads(got[23:], 96.0)
+
+    def test_a_hint_near_enough(self):
+        # 5% off is still a hint; the tempo read is the record's, not the hint's.
+        self.assert_reads(self.run_hints(drums(160.0, 24), (10, 152))[13:], 160.0)
+
+    def test_given_before_the_music(self):
+        got = self.run_hints([0.0] * (3 * RATE) + breaks("broken", 128.0, 20), (1, 128))
+        self.assert_reads(got[8:], 128.0)           # five seconds into the music
+
+    def test_no_tempo_from_noise(self):
+        got = self.run_hints(noise(60, -45, crackle_per_s=6), (5, 128))
+        self.assertEqual(set(got), {None})
+
+    def test_no_tempo_far_from_the_hint(self):
+        # The hint is believed: a 100 BPM hint on a steady 120 gives nothing, not 120.
+        got = self.run_hints(drums(120.0, 30), (10, 100))
+        self.assert_reads(got[7:10], 120.0)
+        self.assertEqual(set(got[11:]), {None})
 
 
 if __name__ == "__main__":
