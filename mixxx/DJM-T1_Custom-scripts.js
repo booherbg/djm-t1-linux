@@ -117,15 +117,15 @@ DJMT1.onThru = function (group) {
 };
 
 // What those buttons do instead, in a Mixxx that can loop a record that is
-// playing and count its beats (docs/live-loop.md of the appliance). Each has
-// its switch on the options page; without that Mixxx they all read 0.
-DJMT1.wax = function (what) {
-    return engine.getValue("[Wax]", "enabled") > 0
-        && engine.getValue("[Wax]", what) > 0;
+// playing and count its beats (docs/live-loop.md of the appliance): it says so
+// itself, deck by deck, on thru and while the switches for it are on. Any
+// other Mixxx has no such control, and that reads 0.
+DJMT1.wax = function (group, what) {
+    return engine.getValue(group, "wax_can_" + what) > 0;
 };
 
 DJMT1.waxPress = function (group, what, key) {
-    if (DJMT1.wax(what)) {
+    if (DJMT1.wax(group, what)) {
         engine.setValue(group, key, 1);
         engine.setValue(group, key, 0);
     }
@@ -279,7 +279,7 @@ DJMT1.connectBank = function (i) {
     }
     engine.makeConnection(d.group, "loop_enabled",
         function () { DJMT1.paintBank(i); });
-    engine.makeConnection(d.group, "passthrough",
+    engine.makeConnection(d.group, "wax_can_count",
         function () { DJMT1.paintBank(i); });
     engine.makeConnection(d.group, "wax_count",
         function () { DJMT1.paintCount(i); });
@@ -290,7 +290,7 @@ DJMT1.connectBank = function (i) {
 // whether they do.
 DJMT1.paintCount = function (i) {
     var d = DJMT1.BANKS[i];
-    if (!DJMT1.onThru(d.group) || !DJMT1.wax("pads")) {
+    if (!DJMT1.wax(d.group, "count")) {
         return false;
     }
     var count = engine.getValue(d.group, "wax_count");
@@ -340,7 +340,7 @@ DJMT1.hotcuePress = function (i, pad, value) {
     }
     if (DJMT1.onThru(d.group)) {
         // This beat is number so and so.
-        if (DJMT1.wax("pads")) {
+        if (DJMT1.wax(d.group, "count")) {
             engine.setValue(d.group, "wax_count_set", pad + 1);
         }
         return;
@@ -357,7 +357,7 @@ DJMT1.hotcueClear = function (i, pad, value) {
     var d = DJMT1.BANKS[i];
     if (DJMT1.onThru(d.group)) {
         if (pad < DJMT1.WAX_FIXES.length) {
-            DJMT1.waxPress(d.group, "pads", DJMT1.WAX_FIXES[pad]);
+            DJMT1.waxPress(d.group, "count", DJMT1.WAX_FIXES[pad]);
         }
         return;
     }
@@ -1715,7 +1715,7 @@ DJMT1.auto_loop_a = function (channel, control, value, status, group) {
     // A signed-relative encoder: 1 is one detent
     // clockwise, 127 one anticlockwise.
     var up = (value < 64);
-    if (DJMT1.onThru("[Channel1]") && DJMT1.wax("loop")) {
+    if (DJMT1.wax("[Channel1]", "loop")) {
         var beats = engine.getValue("[Channel1]", "wax_loop_size") || 4;
         beats = up ? beats * 2 : beats / 2;
         engine.setValue("[Channel1]", "wax_loop_size", Math.max(1, Math.min(16, beats)));
@@ -1731,7 +1731,7 @@ DJMT1.auto_loop_a = function (channel, control, value, status, group) {
 DJMT1.auto_loop_a_shift = function (channel, control, value, status, group) {
     if (DJMT1.onThru("[Channel1]")) {
         // The record's beats, 2 ms a detent.
-        if (DJMT1.wax("pads")) {
+        if (DJMT1.wax("[Channel1]", "count")) {
             engine.setValue("[Channel1]", "wax_beats_nudge",
                 2 * (value < 64 ? value : value - 128));
         }
@@ -1749,7 +1749,7 @@ DJMT1.auto_loop_a_sampler = function (channel, control, value, status, group) {
     // A signed-relative encoder: 1 is one detent
     // clockwise, 127 one anticlockwise.
     var up = (value < 64);
-    if (DJMT1.onThru("[Channel1]") && DJMT1.wax("loop")) {
+    if (DJMT1.wax("[Channel1]", "loop")) {
         var beats = engine.getValue("[Channel1]", "wax_loop_size") || 4;
         beats = up ? beats * 2 : beats / 2;
         engine.setValue("[Channel1]", "wax_loop_size", Math.max(1, Math.min(16, beats)));
@@ -1765,7 +1765,7 @@ DJMT1.auto_loop_a_sampler = function (channel, control, value, status, group) {
 DJMT1.auto_loop_a_sampler_shift = function (channel, control, value, status, group) {
     if (DJMT1.onThru("[Channel1]")) {
         // The record's beats, 2 ms a detent.
-        if (DJMT1.wax("pads")) {
+        if (DJMT1.wax("[Channel1]", "count")) {
             engine.setValue("[Channel1]", "wax_beats_nudge",
                 2 * (value < 64 ? value : value - 128));
         }
@@ -1783,7 +1783,7 @@ DJMT1.auto_loop_a_push_shift = function (channel, control, value, status, group)
     if (value !== 127) {
         return;   // release edge; act on the press only
     }
-    if (DJMT1.onThru("[Channel1]") && DJMT1.wax("loop")) {
+    if (DJMT1.wax("[Channel1]", "loop")) {
         DJMT1.waxPress("[Channel1]", "loop", "wax_loop_last");
         return;
     }
@@ -1806,7 +1806,7 @@ DJMT1.auto_loop_a_push_sampler_shift = function (channel, control, value, status
     if (value !== 127) {
         return;   // release edge; act on the press only
     }
-    if (DJMT1.onThru("[Channel1]") && DJMT1.wax("loop")) {
+    if (DJMT1.wax("[Channel1]", "loop")) {
         DJMT1.waxPress("[Channel1]", "loop", "wax_loop_last");
         return;
     }
@@ -1829,7 +1829,7 @@ DJMT1.auto_loop_b = function (channel, control, value, status, group) {
     // A signed-relative encoder: 1 is one detent
     // clockwise, 127 one anticlockwise.
     var up = (value < 64);
-    if (DJMT1.onThru("[Channel2]") && DJMT1.wax("loop")) {
+    if (DJMT1.wax("[Channel2]", "loop")) {
         var beats = engine.getValue("[Channel2]", "wax_loop_size") || 4;
         beats = up ? beats * 2 : beats / 2;
         engine.setValue("[Channel2]", "wax_loop_size", Math.max(1, Math.min(16, beats)));
@@ -1845,7 +1845,7 @@ DJMT1.auto_loop_b = function (channel, control, value, status, group) {
 DJMT1.auto_loop_b_shift = function (channel, control, value, status, group) {
     if (DJMT1.onThru("[Channel2]")) {
         // The record's beats, 2 ms a detent.
-        if (DJMT1.wax("pads")) {
+        if (DJMT1.wax("[Channel2]", "count")) {
             engine.setValue("[Channel2]", "wax_beats_nudge",
                 2 * (value < 64 ? value : value - 128));
         }
@@ -1863,7 +1863,7 @@ DJMT1.auto_loop_b_sampler = function (channel, control, value, status, group) {
     // A signed-relative encoder: 1 is one detent
     // clockwise, 127 one anticlockwise.
     var up = (value < 64);
-    if (DJMT1.onThru("[Channel2]") && DJMT1.wax("loop")) {
+    if (DJMT1.wax("[Channel2]", "loop")) {
         var beats = engine.getValue("[Channel2]", "wax_loop_size") || 4;
         beats = up ? beats * 2 : beats / 2;
         engine.setValue("[Channel2]", "wax_loop_size", Math.max(1, Math.min(16, beats)));
@@ -1879,7 +1879,7 @@ DJMT1.auto_loop_b_sampler = function (channel, control, value, status, group) {
 DJMT1.auto_loop_b_sampler_shift = function (channel, control, value, status, group) {
     if (DJMT1.onThru("[Channel2]")) {
         // The record's beats, 2 ms a detent.
-        if (DJMT1.wax("pads")) {
+        if (DJMT1.wax("[Channel2]", "count")) {
             engine.setValue("[Channel2]", "wax_beats_nudge",
                 2 * (value < 64 ? value : value - 128));
         }
@@ -1897,7 +1897,7 @@ DJMT1.auto_loop_b_push_shift = function (channel, control, value, status, group)
     if (value !== 127) {
         return;   // release edge; act on the press only
     }
-    if (DJMT1.onThru("[Channel2]") && DJMT1.wax("loop")) {
+    if (DJMT1.wax("[Channel2]", "loop")) {
         DJMT1.waxPress("[Channel2]", "loop", "wax_loop_last");
         return;
     }
@@ -1920,7 +1920,7 @@ DJMT1.auto_loop_b_push_sampler_shift = function (channel, control, value, status
     if (value !== 127) {
         return;   // release edge; act on the press only
     }
-    if (DJMT1.onThru("[Channel2]") && DJMT1.wax("loop")) {
+    if (DJMT1.wax("[Channel2]", "loop")) {
         DJMT1.waxPress("[Channel2]", "loop", "wax_loop_last");
         return;
     }

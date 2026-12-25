@@ -237,7 +237,7 @@ def generate(profile, prefix):
         '    engine.makeConnection(d.group, "loop_enabled",',
         f"        function () {{ {prefix}.paintBank(i); }});",
         *([] if not profile.data.get("thru_wax") else [
-            '    engine.makeConnection(d.group, "passthrough",',
+            '    engine.makeConnection(d.group, "wax_can_count",',
             f"        function () {{ {prefix}.paintBank(i); }});",
             '    engine.makeConnection(d.group, "wax_count",',
             f"        function () {{ {prefix}.paintCount(i); }});",
@@ -250,7 +250,7 @@ def generate(profile, prefix):
             "// whether they do.",
             f"{prefix}.paintCount = function (i) {{",
             f"    var d = {prefix}.BANKS[i];",
-            f'    if (!{prefix}.onThru(d.group) || !{prefix}.wax("pads")) {{',
+            f'    if (!{prefix}.wax(d.group, "count")) {{',
             "        return false;",
             "    }",
             '    var count = engine.getValue(d.group, "wax_count");',
@@ -303,7 +303,7 @@ def generate(profile, prefix):
         "    }",
         *thru_guard(profile, prefix, "d.group", [
             "// This beat is number so and so.",
-            f'if ({prefix}.wax("pads")) {{',
+            f'if ({prefix}.wax(d.group, "count")) {{',
             '    engine.setValue(d.group, "wax_count_set", pad + 1);',
             "}"]),
         f"    var n = {prefix}.bank[i] * d.perBank + pad + 1;",
@@ -318,7 +318,7 @@ def generate(profile, prefix):
         f"    var d = {prefix}.BANKS[i];",
         *thru_guard(profile, prefix, "d.group", [
             f"if (pad < {prefix}.WAX_FIXES.length) {{",
-            f'    {prefix}.waxPress(d.group, "pads", {prefix}.WAX_FIXES[pad]);',
+            f'    {prefix}.waxPress(d.group, "count", {prefix}.WAX_FIXES[pad]);',
             "}"]),
         f"    var n = {prefix}.bank[i] * d.perBank + pad + 1;",
         '    engine.setValue(d.group, "hotcue_" + n + "_clear", 1);',
@@ -759,10 +759,10 @@ def thru_guard(profile, prefix, group, instead=()):
 
 def thru_wax(profile, prefix, group, what, lines):
     """Lines for a function that goes on as usual on thru, unless Mixxx can do
-    something with the record and WHAT ("loop", "pads") is switched on."""
+    something with the record: "loop" it, or "count" its beats."""
     if not (profile.data.get("thru_guard") and profile.data.get("thru_wax")):
         return []
-    return [f'    if ({prefix}.onThru({group}) && {prefix}.wax("{what}")) {{',
+    return [f'    if ({prefix}.wax({group}, "{what}")) {{',
             *("        " + line for line in lines),
             "        return;",
             "    }"]
@@ -781,15 +781,15 @@ def generate_thru_guard(profile, prefix):
         "",
         *([] if not profile.data.get("thru_wax") else [
             "// What those buttons do instead, in a Mixxx that can loop a record that is",
-            "// playing and count its beats (docs/live-loop.md of the appliance). Each has",
-            "// its switch on the options page; without that Mixxx they all read 0.",
-            f"{prefix}.wax = function (what) {{",
-            '    return engine.getValue("[Wax]", "enabled") > 0',
-            '        && engine.getValue("[Wax]", what) > 0;',
+            "// playing and count its beats (docs/live-loop.md of the appliance): it says so",
+            "// itself, deck by deck, on thru and while the switches for it are on. Any",
+            "// other Mixxx has no such control, and that reads 0.",
+            f"{prefix}.wax = function (group, what) {{",
+            '    return engine.getValue(group, "wax_can_" + what) > 0;',
             "};",
             "",
             f"{prefix}.waxPress = function (group, what, key) {{",
-            f"    if ({prefix}.wax(what)) {{",
+            f"    if ({prefix}.wax(group, what)) {{",
             "        engine.setValue(group, key, 1);",
             "        engine.setValue(group, key, 0);",
             "    }",

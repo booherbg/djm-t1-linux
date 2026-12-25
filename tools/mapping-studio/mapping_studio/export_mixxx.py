@@ -537,7 +537,7 @@ def build_script(profile, scripted, prefix, layer="base", hires=(),
             size_key = target.get("size_key", "beatjump_size")
             out.extend(banks.thru_guard(profile, prefix, f'"{group}"', [
                 "// The record's beats, 2 ms a detent.",
-                f'if ({prefix}.wax("pads")) {{',
+                f'if ({prefix}.wax("{group}", "count")) {{',
                 f'    engine.setValue("{group}", "wax_beats_nudge",',
                 "        2 * (value < 64 ? value : value - 128));",
                 "}"]))

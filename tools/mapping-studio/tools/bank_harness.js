@@ -318,10 +318,11 @@ if (DJMT1.onThru) {
 
 // ... and with the live-loop Mixxx and its switches on: they are for the record.
 if (DJMT1.wax) {
-    const WAX = "[Wax]";
+    // What that Mixxx says of the deck: which of the two are switched on, on thru.
+    const can = (loop, count) => { engine.setValue(G, "wax_can_loop", loop); engine.setValue(G, "wax_can_count", count); };
     engine.setValue(G, "track_loaded", 1);
     engine.setValue(G, "passthrough", 1);
-    ["enabled", "loop", "pads"].forEach((k) => engine.setValue(WAX, k, 1));
+    can(1, 1);
     engine.setValue(G, "wax_loop_size", 4);
     const last = (k) => { const w = wrote(G, k); return w.length ? w[w.length - 1][2] : undefined; };
     const toTrack = () => writes.filter((w) => w[0] === G && w[2] !== 0 && !/^(wax_|passthrough$)/.test(w[1])).map((w) => w[1]);
@@ -356,28 +357,33 @@ if (DJMT1.wax) {
     }
     check("... and nothing reaches the track (" + toTrack().join() + ")", toTrack().length === 0);
 
-    for (const off of ["loop", "pads", "enabled"]) {
-        ["enabled", "loop", "pads"].forEach((k) => engine.setValue(WAX, k, k === off ? 0 : 1));
+    for (const [off, loop, count] of [["the loop", 0, 1], ["the count", 1, 0], ["both", 0, 0]]) {
+        can(loop, count);
         writes.length = 0;
-        if (off !== "pads") {
+        if (!loop) {
             DJMT1.loopA(0, 0, 127, 0x90);
             check(off + " off: the loop button does nothing on thru", writes.length === 0);
             push.forEach((f) => DJMT1[f](0, 0, 127, 0x90, G));
             check("... SHIFT + push sets the beatjump, as before", wrote(G, "beatjump_size").length === push.length && wrote(G, "wax_loop_last").length === 0);
         }
-        if (off !== "loop") {
+        if (!count) {
             writes.length = 0;
             DJMT1.hotcuePress(0, 1, 127);
             DJMT1.hotcueClear(0, 1, 127);
             check(off + " off: the hot cues do nothing on thru", writes.length === 0);
         }
     }
+    // Whichever way the count ends, the lights are the hot cues' again at once.
+    engine.setValue(G, "hotcue_1_status", 0);
     engine.setValue(G, "hotcue_2_status", 1);
-    DJMT1.paintBank(0);
-    check("switched off, the lights show the hot cues as before", leds[A.hotcues[1]] === 0x7F);
-    engine.setValue(WAX, "enabled", 1);
-    engine.setValue(G, "passthrough", 0);
-    check("... and so they do off thru", leds[A.hotcues[1]] === 0x7F && leds[A.hotcues[0]] === (engine.getValue(G, "hotcue_1_status") > 0 ? 0x7F : 0));
+    can(1, 1);
+    engine.setValue(G, "wax_count", 1);
+    check("the count has the lights", leds[A.hotcues[0]] === 0x7F && leds[A.hotcues[1]] === 0);
+    can(1, 0);
+    check("switched off, they show the hot cues", leds[A.hotcues[0]] === 0 && leds[A.hotcues[1]] === 0x7F);
+    engine.setValue(G, "wax_count", 1);
+    check("... and no count changes that", leds[A.hotcues[0]] === 0 && leds[A.hotcues[1]] === 0x7F);
+    can(0, 0);
     engine.setValue(G, "passthrough", 0);
     engine.setValue(G, "track_loaded", 0);
 }
