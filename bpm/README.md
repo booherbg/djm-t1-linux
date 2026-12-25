@@ -102,7 +102,11 @@ lags are noise.
   fit of all for ten seconds, by however little: that is how a broken beat
   gets from a first reading of two thirds of its tempo to its tempo once the
   bars have been heard, 15 to 30 s in. The octave of the held tempo does not
-  count (a record pitched out of the range).
+  count (a record pitched out of the range). Ten seconds are not enough
+  against a tempo that has long fitted better: for the usual mix-ups (two
+  thirds, three and four fifths... of the tempo) how much better the held
+  one fitted is added up, the last 40 s counting most, and only when the
+  other has made up for it does it take over.
 - **Timecode**: a control record is a 1 kHz tone, left and right equally loud
   and a quarter cycle apart. A second in which 60% of the spectra are one tone
   between 250 Hz and 3 kHz, and the two channels are uncorrelated, is
@@ -136,6 +140,23 @@ Both were known when the bar was added, so they are not an unseen test of it.
 Unseen: two more held-out tracks lost a wrong stretch (28 and 23 wrong
 seconds, now 8 and 0), and no track of either set has over five wrong seconds
 more than before.
+
+That is from the start of each file. A needle lands anywhere, so the same
+files were also played for 100 s from six places each (from 0 to 140 s in;
+610 runs of 108 files, without the nine whose tempo in Mixxx is itself in
+doubt):
+
+| | all, before | now | breaks and big beat (80 runs, 14 files), before | now |
+|---|---|---|---|---|
+| seconds within 1% of Mixxx, of all seconds | 84.6% | 85.9% | 86.0% | 89.8% |
+| no tempo yet, or none | 9.3% | 9.0% | 9.2% | 9.0% |
+| another tempo altogether (more than 5% off, octaves allowed), of the seconds with one | 2.0% | 0.8% | 5.3% | 1.4% |
+| times it went from the right tempo to such a one | 14 | 7 | 5 | 0 |
+
+One file got worse: an acid track with a line of three sixteenths, at 127,
+has a passage of 50 s in which 84.7 fits a little better. It loses the tempo
+there if it has not been held for a minute by then; the first version never
+did.
 
 Where the reading and Mixxx still disagree, the tempo was measured a third
 way (the kick band's autocorrelation at 16 and 32 beats). Of the 9 held-out
@@ -179,7 +200,7 @@ What still fails, and what got worse:
   right, before 16 and 10). Such a record does repeat every three beats,
   or five. The bar makes this worse where the line is quiet: three against
   four now takes the reading when the line is within about 10 dB of the kick,
-  before within about 6 dB. No record of the 117 got worse for it.
+  before within about 6 dB, unless the tempo has been held for long.
 - **The first half minute of a broken beat** can still read two thirds or
   four fifths, until the bars have been heard and the better tempo has led
   for ten seconds.

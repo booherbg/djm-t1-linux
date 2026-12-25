@@ -266,6 +266,12 @@ class Detector(unittest.TestCase):
             with self.subTest(pattern=name, bpm=bpm):
                 self.assert_settles(self.stereo(breaks(name, bpm, 40, **how)), bpm)
 
+    def test_a_long_held_tempo_outlasts_a_doubtful_passage(self):
+        # After a minute a bass line of three against four comes in: four thirds fits a
+        # little better from then on, and would have taken over after some 20 s.
+        audio = breaks("four", 96.0, 60) + breaks("four", 96.0, 25, three=0.25)
+        self.assert_tempo(self.stereo(audio), 96.0)
+
     def test_quiet_noisy_record(self):
         audio = mix(drums(126.0, 25, level_db=-36), noise(25, -62, crackle_per_s=2))
         self.assert_tempo(self.stereo(audio), 126.0)

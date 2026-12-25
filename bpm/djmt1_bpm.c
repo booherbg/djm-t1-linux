@@ -78,6 +78,8 @@
 #define BAR_GAIN 1.0            /* what 4 and 8 beats count for, against all of those together */
 #define BAR_FADE 0.2            /* they come in over this part of the lags there are */
 #define ALT_SLOW 10             /* s another tempo fits best before it takes over */
+#define RIVALS 6                /* the parts of a tempo it gets taken for */
+#define LEDGER 40.0             /* s for which it counts that it fitted better than they did */
 #define HINT_SPAN 0.06          /* a hint: look within this fraction of it */
 #define HINT_MIN (3 * FPS)      /* and lock on a stretch this short */
 #define TRACK_SPAN 0.08         /* locked: follow within this fraction */
@@ -145,6 +147,7 @@ struct deck {
 	double cand_score[3];
 	int shift_run, alt_run, alt_clear;
 	double alt_bpm;
+	double ledger[RIVALS];  /* locked: how much better the tempo held has fitted, summed */
 	double hint;            /* the tempo is near this, says the DJ; 0: not said */
 	/* beats: positions are frames of the onset curve, where a hit peaks */
 	int phased;
@@ -495,6 +498,47 @@ static struct estimate comb_search(const float *r, int lmax, double lo, double h
 	return e;
 }
 
+static const double rival[RIVALS] = { 2.0 / 3, 3.0 / 4, 4.0 / 5, 5.0 / 4, 4.0 / 3, 3.0 / 2 };
+
+/* The best fit within half a percent of BPM. */
+static double comb_near(const float *r, int lmax, double bpm)
+{
+	double best = -1, s;
+	int k;
+
+	for (k = -5; k <= 5; k++) {
+		s = comb(r, lmax, bpm * (1 + 0.001 * k));
+		if (s > best)
+			best = s;
+	}
+	return best;
+}
+
+/*
+ * A beat and two thirds of it, or four fifths, often fit about equally, and a
+ * passage where the other is a little ahead says nothing against a minute in
+ * which it was behind. So that is kept count of, once the bars can be heard.
+ */
+static void ledger_add(struct deck *d, const float *r, int lmax)
+{
+	double held = comb_near(r, lmax, d->bpm);
+	int i;
+
+	for (i = 0; i < RIVALS; i++)
+		d->ledger[i] += held - comb_near(r, lmax, d->bpm * rival[i]) - d->ledger[i] / LEDGER;
+}
+
+/* Whether the tempo held is still owed more than another one has shown. */
+static int ledger_holds(const struct deck *d, double bpm)
+{
+	int i;
+
+	for (i = 0; i < RIVALS; i++)
+		if (fabs(bpm / (d->bpm * rival[i]) - 1) < 0.02)
+			return d->ledger[i] > 0;
+	return 0;
+}
+
 static void deck_forget(struct deck *d)
 {
 	d->locked = 0;
@@ -653,6 +697,7 @@ static void deck_track(struct deck *d, const struct config *cfg)
 			d->hold = 0;
 			d->anchor = d->odf_from;
 			d->shift_run = d->alt_run = d->alt_clear = 0;
+			memset(d->ledger, 0, sizeof(d->ledger));
 		}
 		return;
 	}
@@ -722,8 +767,11 @@ static void deck_track(struct deck *d, const struct config *cfg)
 	 * clearly better than the one held for five seconds, or has been the
 	 * best fit of all for ten. The second is how a broken beat gets from
 	 * a first reading at two thirds or four fifths to its tempo, once
-	 * the bars have been heard: the two fit about equally.
+	 * the bars have been heard: the two fit about equally. The same ten
+	 * seconds are not enough against a tempo that has long fitted better.
 	 */
+	if (n == WIN_LONG && free_e.bpm > 0)
+		ledger_add(d, r, lmax);
 	if (free_e.score >= SCORE_LOCK && !close_to(free_e.bpm, d->bpm, 0.04) &&
 	    (d->alt_run == 0 || close_to(free_e.bpm, d->alt_bpm, 0.01))) {
 		if (d->alt_run == 0)
@@ -733,12 +781,13 @@ static void deck_track(struct deck *d, const struct config *cfg)
 		/* Not to the octave below a record pitched out of the range, though. */
 		if (d->alt_clear >= 5 ||
 		    (d->alt_run >= ALT_SLOW && !close_to(2 * free_e.bpm, d->bpm, 0.04) &&
-		     !close_to(free_e.bpm, 2 * d->bpm, 0.04))) {
+		     !close_to(free_e.bpm, 2 * d->bpm, 0.04) && !ledger_holds(d, free_e.bpm))) {
 			d->bpm = free_e.bpm;
 			d->conf = score_conf(free_e.score);
 			d->anchor = d->odf_count - (n < 8 * FPS ? n : 8 * FPS);
 			d->hold = 0;
 			d->alt_run = d->alt_clear = d->shift_run = 0;
+			memset(d->ledger, 0, sizeof(d->ledger));
 		}
 	} else {
 		d->alt_run = d->alt_clear = 0;
