@@ -2,7 +2,7 @@
 // engine and checks that the bank is published to, and follows, the skin's
 // bank control (banks.py, `bank_control`).
 //
-//   node tools/bank_harness.js path/to/Mapping-scripts.js [--no-skin | --late-skin]
+//   node tools/bank_harness.js path/to/Mapping-scripts.js [--no-skin | --late-skin] [--keep-going]
 //
 // The mock keeps control values, fires connections when a value changes, runs
 // repeating timers one round per tick(), and records every write and every
@@ -12,7 +12,8 @@
 // appear only after the mapping has started, as in a QOpenGL build of Mixxx,
 // where the skin loads once the window is on screen.
 //
-// Prints one line per check and exits non-zero on the first failure.
+// Prints one line per check and exits non-zero on the first failure, or with --keep-going at the
+// end.
 
 "use strict";
 const fs = require("fs");
@@ -56,6 +57,12 @@ const engine = {
                 .forEach((c) => c.fn(v, g, k));
         }
     },
+    // A gain: silent at 0, as it is in the middle, 4 at the end.
+    getParameter(g, k) {
+        const v = engine.getValue(g, k);
+        return v <= 1 ? v / 2 : 0.5 + (v - 1) / 6;
+    },
+    setParameter(g, k, p) { engine.setValue(g, k, p <= 0.5 ? 2 * p : 1 + 6 * (p - 0.5)); },
     makeConnection(g, k, fn) {
         if (missing(g)) {
             return undefined;
@@ -83,11 +90,15 @@ const DJMT1 = new Function("engine", "midi", "console", src + "\nreturn DJMT1;")
     engine, midi, console_);
 
 let checks = 0;
+const keepGoing = process.argv.includes("--keep-going");
 function check(what, ok) {
     checks++;
     console.log((ok ? "ok   " : "FAIL ") + what);
     if (!ok) {
-        process.exit(1);
+        process.exitCode = 1;
+        if (!keepGoing) {
+            process.exit(1);
+        }
     }
 }
 function wrote(g, k) {
@@ -388,4 +399,275 @@ if (DJMT1.wax) {
     engine.setValue(G, "track_loaded", 0);
 }
 
-console.log(checks + " checks passed");
+// ... and its samplers: an empty button takes the loop that the deck makes of the record.
+if (DJMT1.wax) {
+    const [S1, S2, S3] = A.samplers;
+    const pads = [1, 2, 3, 4].map((n) => (v) => DJMT1["samplerA" + n](0, A.samplerPads[n - 1], v, 0x90));
+    const [press1, press2, press3, press4] = pads;
+    const tap = (pad) => { pad(127); pad(0); };
+    const sent = (g, k) => wrote(g, k).map((w) => w[2]).join();
+    const order = (...what) => what.map(([g, k]) => writes.findIndex((w) => w[0] === g && w[1] === k))
+        .every((at, i, all) => at >= 0 && (i === 0 || at > all[i - 1]));
+    const set = (g, all) => Object.keys(all).forEach((k) => engine.setValue(g, k, all[k]));
+    // Mixxx says itself that there is a record to loop: on thru only.
+    const thru = (on) => set(G, { passthrough: on, wax_can_loop: on, wax_can_count: on });
+    // What Mixxx does once it has been thrown: it is on its way, it is loaded, it plays.
+    const isComing = (n) => set(G, { wax_throwing: n, wax_can_throw: 0 });
+    const arrives = (s, n) => {
+        set(s, { pregain: 0.7, wax_loop: 4, track_loaded: 1 });
+        set(s, { play: 1 });
+        set(G, { wax_throwing: 0, wax_thrown: n, wax_loop_state: 5 });
+    };
+
+    const all = () => writes.map((w) => w[0] + w[1] + w[2]).join();
+
+    engine.setValue(SKIN, "pad_mode", 0);
+    set("[Wax]", { enabled: 1, throw: 1 });
+    A.samplers.forEach((s) => set(s, { track_loaded: 0, play: 0, wax_loop: 0, pregain: 1 }));
+    thru(1);
+    set(G, { track_loaded: 1, wax_loop_state: 0, wax_can_throw: 0 });
+
+    writes.length = 0;
+    tap(press2);
+    check("a record and no loop: an empty button loads the selected track, as ever", sent(S2, "LoadSelectedTrack") === "1"
+        && wrote(G, "wax_throw").length === 0);
+    set(G, { wax_loop_state: 1 });
+    writes.length = 0;
+    tap(press2);
+    check("a loop that cannot be thrown yet: the button does nothing", writes.length === 0);
+    set("[Wax]", { throw: 0 });
+    writes.length = 0;
+    tap(press2);
+    check("... with the throw switched off it loads the selected track, as ever", all() === S2 + "LoadSelectedTrack1");
+    set("[Wax]", { throw: 1 });
+    set(G, { wax_loop_state: 2, wax_can_throw: 1 });
+    writes.length = 0;
+    press2(127);
+    check("a loop: the empty button takes it", sent(G, "wax_throw") === "2" && wrote(S2, "LoadSelectedTrack").length === 0);
+    isComing(2);
+    writes.length = 0;
+    press2(0);
+    tap(press2);
+    check("... and is not pressed again while it is on its way", writes.length === 0);
+    DJMT1.samplerA2Eject(0, 0, 127, 0x90);
+    check("... nor is an empty slot emptied, which to Mixxx means to bring back what was in it", writes.length === 0);
+    DJMT1.samplerA3Eject(0, 0, 127, 0x90);
+    check("... another one is Mixxx's", sent(S3, "eject") === "1,0");
+    const blinks = (pad) => {
+        const lights = [];
+        for (let i = 0; i < 6; i++) { lights.push(leds[A.samplerPads[pad]]); tick(); }
+        return lights.includes(0x7F) && lights.includes(0);
+    };
+    check("... when it blinks", blinks(1) && !blinks(2) && leds[A.samplerPads[2]] === 0);
+    arrives(S2, 2);
+    for (let i = 0; i < 3; i++) { tick(); }
+    check("... until it is there", leds[A.samplerPads[1]] === 0x7F && timers.length === 0);
+    writes.length = 0;
+    tap(press3);
+    check("the loop is in the sampler now: another empty button does nothing", writes.length === 0);
+
+    writes.length = 0;
+    tap(press2);
+    check("pressed again, it stops, and stays inside of the loop", sent(S2, "play") === "0" && sent(S2, "cue_gotoandstop") === "1"
+        && wrote(S2, "playposition").length === 0);
+    set(G, { wax_loop_state: 0, wax_thrown: 0, wax_bpm: 0 });
+    writes.length = 0;
+    tap(press2);
+    check("... and starts", writes.map((w) => w[0] + w[1] + w[2]).join() === S2 + "cue_gotoandplay1");
+    set(S2, { play: 1 });
+    writes.length = 0;
+    DJMT1.samplerRepeatA(0, 0, 127);
+    check("SHIFT + ACTIVE leaves loops alone", wrote(S2, "repeat").length === 0 && sent(S3, "repeat") === "1");
+    DJMT1.samplerRepeatA(0, 0, 0);
+    DJMT1.samplerRepeatA(0, 0, 127);
+    check("... and again: the others as they were", wrote(S2, "repeat").length === 0 && sent(S3, "repeat") === "1,0");
+    // It can come back between the beats of what else plays: that is heard, and put right.
+    const shift = (n, v) => DJMT1["samplerA" + n + "Eject"](0, 0, v, 0x90);
+    writes.length = 0;
+    shift(2, 127);
+    check("SHIFT + the button of a loop that plays: half a beat over", writes.map((w) => w[0] + w[1] + w[2]).join() === S2 + "wax_beats_half1");
+    shift(2, 0);
+    check("... when it is pressed, not when it is let go of", writes.length === 1);
+    shift(2, 127);
+    check("... and back", sent(S2, "wax_beats_half") === "1,0" && wrote(S2, "eject").length === 0);
+    for (const k of ["throw", "enabled"]) {
+        set("[Wax]", { [k]: 0 });
+        writes.length = 0;
+        shift(2, 127);
+        check("... with [Wax]," + k + " off it is a sample like any other", all() === S2 + "eject1," + S2 + "eject0");
+        set("[Wax]", { [k]: 1 });
+    }
+    set(S2, { pregain: 0.01 });
+    writes.length = 0;
+    shift(2, 127);
+    check("... turned down to nothing it is taken out, and stopped for that", order([S2, "play"], [S2, "eject"])
+        && sent(S2, "play") === "0" && sent(S2, "eject") === "1,0" && wrote(S2, "wax_beats_half").length === 0);
+    set(S2, { pregain: 0.7, play: 1 });
+    set(S2, { play: 0 });
+    writes.length = 0;
+    shift(2, 127);
+    check("... if it is stopped it is taken out, as a sample is", writes.map((w) => w[0] + w[1] + w[2]).join() === S2 + "eject1," + S2 + "eject0");
+    set(S1, { track_loaded: 1, play: 1 });
+    writes.length = 0;
+    shift(1, 127);
+    check("... and a sample that plays is Mixxx's to refuse", sent(S1, "eject") === "1,0" && wrote(S1, "wax_beats_half").length === 0);
+    set(S1, { track_loaded: 0, play: 0 });
+
+    // Held down to play: the press that throws it is not one of those.
+    set(S2, { play: 0 });
+    DJMT1.samplerHoldA(0, 0, 127);
+    set(G, { wax_loop_state: 2, wax_can_throw: 1 });
+    press3(127);
+    isComing(3);
+    arrives(S3, 3);
+    writes.length = 0;
+    press3(0);
+    check("play while held: letting go of the button that has thrown it does not stop it", writes.length === 0);
+    set(S3, { play: 0 });
+    press3(127);
+    check("... but from then on it plays while held", sent(S3, "cue_gotoandplay") === "1");
+    set(S3, { play: 1 });
+    press3(0);
+    check("... and no longer", sent(S3, "cue_gotoandstop") === "1");
+    // What the mixer sends as a button is let go of depends on SHIFT, and on SELECT.
+    set(S3, { play: 1 });
+    writes.length = 0;
+    shift(3, 127);
+    press3(0);
+    check("... SHIFT let go of before the button: that does not stop it", all() === S3 + "wax_beats_half1");
+    set(S3, { play: 0 });
+    press3(127);
+    set(S3, { play: 1 });
+    writes.length = 0;
+    shift(3, 0);
+    check("... SHIFT pressed after the button: that does", all() === S3 + "play0," + S3 + "cue_gotoandstop1");
+    set(S3, { play: 1 });
+    writes.length = 0;
+    press3(0);
+    check("... once", writes.length === 0);
+    thru(0);
+    DJMT1.hotcuePress(0, 2, 127);
+    writes.length = 0;
+    press3(0);
+    check("... and a hot cue that is held across SELECT does not", writes.length === 0);
+    DJMT1.hotcuePress(0, 2, 0);
+    thru(1);
+    set(S3, { track_loaded: 0, play: 0, wax_loop: 0 });
+    set(G, { wax_loop_state: 2, wax_can_throw: 1, wax_thrown: 0 });
+    press3(127);
+    isComing(3);
+    shift(3, 0);
+    arrives(S3, 3);
+    set(S3, { play: 0 });
+    press3(127);
+    set(S3, { play: 1 });
+    writes.length = 0;
+    press3(0);
+    check("... thrown, SHIFT pressed and both let go of: the next press is one like any other", all() === S3 + "play0," + S3 + "cue_gotoandstop1");
+    set(S3, { play: 0 });
+    DJMT1.samplerHoldA(0, 0, 127);
+    set(G, { wax_loop_state: 0, wax_can_throw: 0, wax_thrown: 0 });
+
+    // How loud: SHIFT + AUTO LOOP, in this mode only.
+    const turn = (v) => DJMT1.auto_loop_a_sampler_shift(0, 0, v, 0xB0, G);
+    const push = () => DJMT1.auto_loop_a_push_sampler_shift(0, 0, 127, 0x90, G);
+    set(S1, { track_loaded: 1, pregain: 1 });
+    set(S2, { pregain: 0.7 });
+    thru(0);
+    writes.length = 0;
+    turn(127);
+    turn(126);
+    check("SHIFT + AUTO LOOP turns the four samplers down", A.samplers.every((s) => wrote(s, "pregain").length === 2)
+        && values[key(S1, "pregain")] < 1 && values[key(S1, "pregain")] > 0.8
+        && values[key(S2, "pregain")] < 0.7 && wrote(G, "beatjump").length === 0);
+    for (let i = 0; i < 80; i++) { turn(127); }
+    check("... to nothing", A.samplers.every((s) => values[key(s, "pregain")] === 0));
+    turn(1);
+    check("... and up", A.samplers.every((s) => values[key(s, "pregain")] > 0));
+    push();
+    check("SHIFT + push: as they were", values[key(S1, "pregain")] === 1 && values[key(S2, "pregain")] === 0.7
+        && wrote(G, "beatjump_size").length === 0);
+    for (let i = 0; i < 80; i++) { turn(127); }
+    set(S2, { play: 1 });
+    writes.length = 0;
+    tap(press2);
+    check("turned down to nothing, a press on the button is to hear it again", sent(S2, "cue_gotoandplay") === "1"
+        && values[key(S2, "pregain")] === 0.7 && wrote(S2, "play").length === 0);
+    set(S1, { play: 0 });
+    tap(press1);
+    check("... also with a sample", sent(S1, "cue_gotoandplay") === "1" && values[key(S1, "pregain")] === 1);
+    thru(1);
+    writes.length = 0;
+    push();
+    check("on thru SHIFT + push loops what just played, in this mode too", wrote(G, "wax_loop_last").length === 2
+        && A.samplers.every((s) => wrote(s, "pregain").length === 0));
+    turn(1);
+    check("... and the turn is the samplers' there as well", wrote(S1, "pregain").length === 1 && wrote(G, "wax_beats_nudge").length === 0);
+    thru(0);
+    set(G, { beatjump_size: 4 });
+    engine.setValue(SKIN, "pad_mode", 1);
+    writes.length = 0;
+    turn(1);
+    push();
+    check("with other buttons than the samplers' it is the beatjump, as in hot cue mode", sent(G, "beatjump") === "4"
+        && wrote(G, "beatjump_size").length === 1 && wrote(S1, "pregain").length === 0);
+    engine.setValue(SKIN, "pad_mode", 0);
+
+    // To start it in time with whatever plays is Mixxx's business, and nobody else's clock.
+    const GB = B.group;
+    set(GB, { track_loaded: 1, play: 1, bpm: 126 });
+    set(S2, { play: 0, pregain: 0.7 });
+    writes.length = 0;
+    tap(press2);
+    check("a loop starts as a sample does, over a track as well", writes.map((w) => w[0] + w[1] + w[2]).join() === S2 + "cue_gotoandplay1");
+    set(GB, { track_loaded: 0, play: 0 });
+    set(S1, { play: 1 });
+    writes.length = 0;
+    tap(press1);
+    check("a sample that is no loop stops at its beginning", writes.map((w) => w[1] + w[2]).join() === "play0,playposition0");
+
+    // The mixer's own controls, if CH 1 is lit: how loud the loop is at the moment.
+    const thrownAt = () => {
+        set(S3, { track_loaded: 0, play: 0, wax_loop: 0 });
+        thru(1);
+        set(G, { wax_loop_state: 2, wax_can_throw: 1, wax_throwing: 0 });
+        writes.length = 0;
+        tap(press3);
+        return wrote(G, "wax_throw_level").map((w) => w[2]);
+    };
+    check("thrown with nothing known of the mixer's fader: as loud as the deck", thrownAt().join() === "1"
+        && order([G, "wax_throw_level"], [G, "wax_throw"]));
+    DJMT1.mixerA(0, 21, 127, 0xB0);
+    check("... with the fader up: the same", thrownAt().join() === "1");
+    DJMT1.mixerA(0, 21, 64, 0xB0);
+    const half = thrownAt()[0];
+    check("... halfway: softer", half > 0.1 && half < 0.6);
+    DJMT1.mixerA(0, 21, 127, 0xB0);
+    DJMT1.mixerA(0, 13, 127, 0xB0);
+    const up = thrownAt()[0];
+    check("... TRIM up: louder", up > 1.5 && up < 4);
+    DJMT1.mixerA(0, 13, 64, 0xB0);
+    check("... and back", thrownAt().join() === "1" && writes.every((w) => !/volume|crossfader|parameter/.test(w[1])));
+    DJMT1.mixerA(0, 85, 0, 0xB0);
+    check("... with SHIFT it is the same fader", thrownAt().join() === "0");
+    DJMT1.mixerA(0, 21, 127, 0xB0);
+    // Which end of it is whose has not been measured, and a loop that starts silent is the worst.
+    DJMT1.mixerA(0, 23, 0, 0xB0);
+    DJMT1.mixerA(0, 24, 0, 0xB0);
+    check("... the crossfader is not asked", thrownAt().join() === "1" && !/crossfader/i.test(src.slice(src.indexOf("DJMT1.BANKS"), src.indexOf("DJMT1.bank = "))));
+    DJMT1.mixerB(0, 22, 0, 0xB0);
+    DJMT1.mixerB(0, 21, 0, 0xB0);
+    check("... the other channel's fader does nothing here", thrownAt().join() === "1" && DJMT1.mixerLevel(1) === 0);
+    isComing(3);
+    check("a second loop blinks as well", blinks(2) && timers.length === 1);
+    set(S3, { pregain: 0.01, wax_loop: 4, track_loaded: 1 });
+    set(S3, { play: 1 });
+    set(G, { wax_throwing: 0, wax_thrown: 3, wax_loop_state: 5 });
+    check("... until it is there", !blinks(2) && leds[A.samplerPads[2]] === 0x7F && timers.length === 0);
+    tap(press3);
+    check("... thrown when it was not to be heard, a press on the button is to hear it", values[key(S3, "pregain")] === 1);
+    thru(0);
+    set(G, { track_loaded: 0, wax_loop_state: 0, wax_can_throw: 0 });
+}
+
+console.log(checks + (process.exitCode ? " checks, not all passed" : " checks passed"));

@@ -3,7 +3,7 @@
 //
 // Controller: DJM-T1_Custom
 // Layer:      base
-// Generated:  2026-12-24
+// Generated:  2026-12-25
 
 var DJMT1 = {};
 
@@ -150,6 +150,8 @@ DJMT1.BANKS = [
         samplerPads: [28, 32, 36, 40],
         samplerModeLed: 44,
         bankControl: ["[TerminalWide]", "hotcue_bank_1"],
+        // The channel's TRIM and fader.
+        mixer: [13, 21],
     },
     {
         deck: "B", group: "[Channel2]",
@@ -161,6 +163,8 @@ DJMT1.BANKS = [
         samplerPads: [30, 34, 38, 42],
         samplerModeLed: 46,
         bankControl: ["[TerminalWide]", "hotcue_bank_2"],
+        // The channel's TRIM and fader.
+        mixer: [14, 22],
     },
 ];
 
@@ -189,6 +193,8 @@ DJMT1.initBanks = function () {
         DJMT1.hotcueHeld[i] = [];
         DJMT1.rollSet[i] = 0;
         DJMT1.rollHeld[i] = [];
+        DJMT1.mixer[i] = [1, 1];
+        DJMT1.samplerHeld[i] = [];
         DJMT1.connectBank(i);
         DJMT1.paintBank(i);
     }
@@ -283,6 +289,13 @@ DJMT1.connectBank = function (i) {
         function () { DJMT1.paintBank(i); });
     engine.makeConnection(d.group, "wax_count",
         function () { DJMT1.paintCount(i); });
+    engine.makeConnection(d.group, "wax_throwing",
+        function (n) { DJMT1.followThrow(i, n); });
+    d.samplers.forEach(function (s) {
+        engine.makeConnection(s, "wax_loop", function (beats) {
+            DJMT1.followLoop(s, beats);
+        });
+    });
     DJMT1.followBankControl(i);
 };
 
@@ -377,69 +390,12 @@ DJMT1.toggleBank = function (i, value) {
 
 // --- sampler pads ----------------------------------------------
 
-DJMT1.samplerPlay = function (i, pad, value) {
-    var d = DJMT1.BANKS[i];
-    var s = d.samplers[pad];
-    if (s === undefined) {
-        return;
-    }
-    if (engine.getValue(s, "track_loaded") === 0) {
-        if (value !== 0) {
-            // Nothing in the slot yet, so the press loads rather than
-            // plays, which is what the hardware's own manual promises.
-            engine.setValue(s, "LoadSelectedTrack", 1);
-        }
-        return;
-    }
-    if (DJMT1.samplerHold[i]) {
-        // Trigger mode: sound for exactly as long as the pad is down.
-        if (value !== 0) {
-            engine.setValue(s, "cue_gotoandplay", 1);
-        } else {
-            engine.setValue(s, "play", 0);
-            engine.setValue(s, "playposition", 0);
-        }
-        return;
-    }
-    if (value === 0) {
-        return;
-    }
-    if (engine.getValue(s, "play") > 0) {
-        engine.setValue(s, "play", 0);
-        engine.setValue(s, "playposition", 0);
-    } else {
-        engine.setValue(s, "cue_gotoandplay", 1);
-    }
-};
-
-DJMT1.samplerEjectSlot = function (i, pad, value) {
-    if (value === 0) {
-        return;
-    }
-    var s = DJMT1.BANKS[i].samplers[pad];
-    if (s !== undefined) {
-        engine.setValue(s, "eject", 1);
-        engine.setValue(s, "eject", 0);
-    }
-};
-
 DJMT1.samplerToggleHold = function (i, value) {
     if (value === 0) {
         return;
     }
     DJMT1.samplerHold[i] = !DJMT1.samplerHold[i];
     DJMT1.paintBank(i);
-};
-
-DJMT1.samplerToggleRepeat = function (i, value) {
-    if (value === 0) {
-        return;
-    }
-    var d = DJMT1.BANKS[i];
-    var on = engine.getValue(d.samplers[0], "repeat") ? 0 : 1;
-    for (var s = 0; s < d.samplers.length; s++) {
-        engine.setValue(d.samplers[s], "repeat", on);
-    }
 };
 
 DJMT1.samplerGain = function (i, value) {
@@ -463,6 +419,203 @@ DJMT1.samplerGainReset = function (i, value) {
     }
 };
 
+// --- loops in the samplers ---------------------------------------
+//
+// An empty button takes the loop that the deck makes of a record: Mixxx puts it
+// into the slot, and the sampler goes on with it in place of the deck. The loop
+// stays there, and the button starts and stops it. That it starts in time with
+// what plays then, and stays so, is Mixxx's doing as well (docs/live-loop.md of
+// the appliance).
+
+DJMT1.samplerHeld = [];       // per deck: the buttons that are held down to play
+DJMT1.blinkMs = 120;
+DJMT1.blinkTimer = [];
+DJMT1.blinkOn = [];
+DJMT1.levels = {};    // per sampler: how loud its loop was when it was thrown
+
+DJMT1.samplerNumber = function (s) {
+    return parseInt(s.replace(/^\D+/, ""), 10);
+};
+
+DJMT1.isLoop = function (s) {
+    return engine.getValue(s, "wax_loop") > 0;
+};
+
+// Whether Mixxx makes more of a loop than of a sample. That can be switched off.
+DJMT1.canThrow = function () {
+    return engine.getValue("[Wax]", "throw") > 0 && engine.getValue("[Wax]", "enabled") > 0;
+};
+
+// Whether the loop is on its way into that slot.
+DJMT1.isComing = function (i, s) {
+    return engine.getValue(DJMT1.BANKS[i].group, "wax_throwing") === DJMT1.samplerNumber(s);
+};
+
+DJMT1.samplerPlay = function (i, pad, value) {
+    var s = DJMT1.BANKS[i].samplers[pad];
+    if (s === undefined) {
+        return;
+    }
+    if (value === 0) {
+        DJMT1.samplerRelease(i, pad);
+    } else if (DJMT1.isComing(i, s)) {
+        return;
+    } else if (!(engine.getValue(s, "track_loaded") > 0)) {
+        DJMT1.samplerFill(i, s);
+    } else if (DJMT1.samplerHold[i]) {
+        // Trigger mode: sound for exactly as long as the pad is down.
+        DJMT1.samplerHeld[i][pad] = true;
+        DJMT1.samplerStart(s);
+    } else if (engine.getValue(s, "play") > 0 && !DJMT1.isSilent(s)) {
+        DJMT1.samplerStop(s);
+    } else {
+        DJMT1.samplerStart(s);
+    }
+};
+
+// Which button the mixer says is let go of depends on SHIFT and SELECT at that moment. Only what
+// a press has started ends with it: not the loop that it has thrown, for one.
+DJMT1.samplerRelease = function (i, pad) {
+    if (DJMT1.samplerHeld[i][pad]) {
+        DJMT1.samplerHeld[i][pad] = false;
+        DJMT1.samplerStop(DJMT1.BANKS[i].samplers[pad]);
+    }
+};
+
+// An empty slot takes the deck's loop, or else the track that is selected in the library.
+DJMT1.samplerFill = function (i, s) {
+    var deck = DJMT1.BANKS[i].group;
+    if (engine.getValue(deck, "wax_can_throw") > 0) {
+        engine.setValue(deck, "wax_throw_level", DJMT1.mixerLevel(i));
+        engine.setValue(deck, "wax_throw", DJMT1.samplerNumber(s));
+    } else if (!(engine.getValue(deck, "wax_loop_state") > 0) || !DJMT1.canThrow()) {
+        // With a loop that is not ready yet, or has gone to a sampler already, that is not
+        // what was meant.
+        engine.setValue(s, "LoadSelectedTrack", 1);
+    }
+};
+
+// SHIFT + button.
+DJMT1.samplerEjectSlot = function (i, pad, value) {
+    var s = DJMT1.BANKS[i].samplers[pad];
+    if (s === undefined) {
+        return;
+    }
+    if (value === 0) {
+        DJMT1.samplerRelease(i, pad);
+        return;
+    }
+    if (DJMT1.isComing(i, s)) {
+        return;     // Mixxx would load what was in it before
+    }
+    if (DJMT1.isLoop(s) && engine.getValue(s, "play") > 0) {
+        if (DJMT1.isSilent(s)) {
+            DJMT1.samplerStop(s);     // Mixxx does not take out what plays
+        } else if (DJMT1.canThrow()) {
+            // It came back between the beats of what else plays.
+            engine.setValue(s, "wax_beats_half", engine.getValue(s, "wax_beats_half") > 0 ? 0 : 1);
+            return;
+        }
+    }
+    engine.setValue(s, "eject", 1);
+    engine.setValue(s, "eject", 0);
+};
+
+DJMT1.samplerToggleRepeat = function (i, value) {
+    if (value === 0) {
+        return;
+    }
+    // Not those with a loop, which goes round without that.
+    var samplers = DJMT1.BANKS[i].samplers.filter(function (s) {
+        return !DJMT1.isLoop(s);
+    });
+    var on = samplers.some(function (s) {
+        return engine.getValue(s, "repeat") > 0;
+    }) ? 0 : 1;
+    samplers.forEach(function (s) {
+        engine.setValue(s, "repeat", on);
+    });
+};
+
+// The button blinks while its loop is on the way.
+DJMT1.followThrow = function (i, n) {
+    if (DJMT1.blinkTimer[i]) {
+        engine.stopTimer(DJMT1.blinkTimer[i]);
+    }
+    DJMT1.blinkTimer[i] = n > 0 ? engine.beginTimer(DJMT1.blinkMs, function () {
+        DJMT1.blinkOn[i] = !DJMT1.blinkOn[i];
+        DJMT1.paintSecondLayer(i);
+    }) : 0;
+    DJMT1.paintSecondLayer(i);
+};
+
+DJMT1.followLoop = function (s, beats) {
+    DJMT1.levels[s] = beats > 0 && !DJMT1.isSilent(s) ? engine.getValue(s, "pregain") : 1;
+};
+
+DJMT1.isSilent = function (s) {
+    return engine.getParameter(s, "pregain") < 1 / 64;
+};
+
+DJMT1.resetLevel = function (s) {
+    engine.setValue(s, "pregain", DJMT1.levels[s] || 1);
+};
+
+DJMT1.samplerStart = function (s) {
+    if (DJMT1.isSilent(s)) {
+        // It has been turned down to nothing, and is to be heard now.
+        DJMT1.resetLevel(s);
+    }
+    engine.setValue(s, "cue_gotoandplay", 1);
+};
+
+DJMT1.samplerStop = function (s) {
+    engine.setValue(s, "play", 0);
+    if (DJMT1.isLoop(s)) {
+        // The file starts before the loop, and going there would end it.
+        engine.setValue(s, "cue_gotoandstop", 1);
+    } else {
+        engine.setValue(s, "playposition", 0);
+    }
+};
+
+// -- how loud --
+
+// SHIFT + AUTO LOOP. In the middle a sampler is as loud as it was made.
+DJMT1.samplerTurn = function (i, value) {
+    // Signed relative: 1..30 clockwise, 127..98 anticlockwise.
+    var delta = (value < 64 ? value : value - 128) / 64;
+    DJMT1.BANKS[i].samplers.forEach(function (s) {
+        var p = engine.getParameter(s, "pregain") + delta;
+        engine.setParameter(s, "pregain", Math.max(0, Math.min(1, p)));
+    });
+};
+
+DJMT1.samplerTurnBack = function (i) {
+    DJMT1.BANKS[i].samplers.forEach(DJMT1.resetLevel);
+};
+
+// The samplers come into the mixer after its faders. To be as loud as it was, a loop has to be
+// told what those did to it: the mixer says so if CH 1 or CH 2 is lit, and only once they are
+// moved. Until then they are taken to be up. The curves are a guess between their ends. Not the
+// crossfader: which end of it is whose is to be measured first.
+DJMT1.mixer = [];
+DJMT1.mixerMoved = function (i, control, value) {
+    var which = DJMT1.BANKS[i].mixer.indexOf(control & 0x3F);     // SHIFT adds 64
+    if (which < 0) {
+        return;
+    }
+    var up = value / 127;
+    DJMT1.mixer[i][which] = which === 1 ? up * up
+        : value > 64 ? Math.pow(10, 9 / 20 * (value - 64) / 63)     // TRIM: up to 9 dB
+        : Math.pow(value / 64, 2);
+};
+
+DJMT1.mixerLevel = function (i) {
+    return DJMT1.mixer[i][0] * DJMT1.mixer[i][1];
+};
+
+
 // --- what SAMPLER mode does --------------------------------------
 //
 // The firmware's SAMPLER mode (the SELECT button) re-addresses the four cue
@@ -479,7 +632,8 @@ DJMT1.samplerGainReset = function (i, value) {
 //              (lit) switches them to 1/32, 1/16, 1/8 and 1/4.
 //
 // AUTO LOOP is not part of this: the profile binds its SAMPLER-mode addresses
-// to the same loop and beatjump controls as in hot cue mode.
+// to the same loop and beatjump controls as in hot cue mode, but for SHIFT + AUTO
+// LOOP while the buttons are the samplers': that is how loud those are.
 // Until the skin's control exists, or under a skin without it, it is sampler.
 DJMT1.secondMode = "sampler";
 DJMT1.secondModeRetryMs = 1000;
@@ -557,6 +711,10 @@ DJMT1.paintSecondLayer = function (i) {
             // playing and loaded look the same.
             lit = p < d.samplers.length
                 && engine.getValue(d.samplers[p], "track_loaded") > 0;
+            if (p < d.samplers.length && DJMT1.blinkTimer[i]
+                    && engine.getValue(d.group, "wax_throwing") === DJMT1.samplerNumber(d.samplers[p])) {
+                lit = DJMT1.blinkOn[i];
+            }
         }
         midi.sendShortMsg(status, d.samplerPads[p], lit ? 0x7F : 0x00);
     }
@@ -738,6 +896,9 @@ DJMT1.samplerGainA = function (ch, ctrl, value) {
 DJMT1.samplerGainResetA = function (ch, ctrl, value) {
     DJMT1.samplerGainReset(0, value);
 };
+DJMT1.mixerA = function (ch, ctrl, value) {
+    DJMT1.mixerMoved(0, ctrl, value);
+};
 
 DJMT1.hotcueB1 = function (ch, ctrl, value, status) {
     // A note-off is a release, whatever its velocity.
@@ -809,6 +970,9 @@ DJMT1.samplerGainB = function (ch, ctrl, value) {
 };
 DJMT1.samplerGainResetB = function (ch, ctrl, value) {
     DJMT1.samplerGainReset(1, value);
+};
+DJMT1.mixerB = function (ch, ctrl, value) {
+    DJMT1.mixerMoved(1, ctrl, value);
 };
 
 // One button, same control on several decks.
@@ -1763,6 +1927,10 @@ DJMT1.auto_loop_a_sampler = function (channel, control, value, status, group) {
 
 // AUTO LOOP A
 DJMT1.auto_loop_a_sampler_shift = function (channel, control, value, status, group) {
+    if (DJMT1.secondMode === "sampler") {
+        DJMT1.samplerTurn(0, value);
+        return;
+    }
     if (DJMT1.onThru("[Channel1]")) {
         // The record's beats, 2 ms a detent.
         if (DJMT1.wax("[Channel1]", "count")) {
@@ -1805,6 +1973,10 @@ DJMT1.auto_loop_a_push_shift = function (channel, control, value, status, group)
 DJMT1.auto_loop_a_push_sampler_shift = function (channel, control, value, status, group) {
     if (value !== 127) {
         return;   // release edge; act on the press only
+    }
+    if (DJMT1.secondMode === "sampler" && !DJMT1.onThru("[Channel1]")) {
+        DJMT1.samplerTurnBack(0);
+        return;
     }
     if (DJMT1.wax("[Channel1]", "loop")) {
         DJMT1.waxPress("[Channel1]", "loop", "wax_loop_last");
@@ -1877,6 +2049,10 @@ DJMT1.auto_loop_b_sampler = function (channel, control, value, status, group) {
 
 // AUTO LOOP B
 DJMT1.auto_loop_b_sampler_shift = function (channel, control, value, status, group) {
+    if (DJMT1.secondMode === "sampler") {
+        DJMT1.samplerTurn(1, value);
+        return;
+    }
     if (DJMT1.onThru("[Channel2]")) {
         // The record's beats, 2 ms a detent.
         if (DJMT1.wax("[Channel2]", "count")) {
@@ -1919,6 +2095,10 @@ DJMT1.auto_loop_b_push_shift = function (channel, control, value, status, group)
 DJMT1.auto_loop_b_push_sampler_shift = function (channel, control, value, status, group) {
     if (value !== 127) {
         return;   // release edge; act on the press only
+    }
+    if (DJMT1.secondMode === "sampler" && !DJMT1.onThru("[Channel2]")) {
+        DJMT1.samplerTurnBack(1);
+        return;
     }
     if (DJMT1.wax("[Channel2]", "loop")) {
         DJMT1.waxPress("[Channel2]", "loop", "wax_loop_last");

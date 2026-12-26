@@ -498,6 +498,7 @@ def build_script(profile, scripted, prefix, layer="base", hires=(),
                 out.append(f'    engine.setValue("{group}", "{key}",')
                 out.append(f'        engine.getValue("{group}", "{key}") ? 0 : 1);')
             elif target.get("cycle"):
+                out.extend(banks.sampler_volume(profile, prefix, target, "samplerTurnBack({i})"))
                 if key == "beatjump_size":
                     # SHIFT + the loop encoder's push: the length of a beatjump, which
                     # there is none of on thru.
@@ -535,6 +536,7 @@ def build_script(profile, scripted, prefix, layer="base", hires=(),
             out.append(f'    engine.setValue("{group}", "{key}", v);')
         elif binding.get("mode") == "relative" and target.get("relative_action") == "beatjump":
             size_key = target.get("size_key", "beatjump_size")
+            out.extend(banks.sampler_volume(profile, prefix, target, "samplerTurn({i}, value)"))
             out.extend(banks.thru_guard(profile, prefix, f'"{group}"', [
                 "// The record's beats, 2 ms a detent.",
                 f'if ({prefix}.wax("{group}", "count")) {{',

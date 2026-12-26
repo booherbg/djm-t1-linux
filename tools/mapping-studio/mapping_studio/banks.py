@@ -95,6 +95,74 @@ def _second_mode_table(profile, prefix):
     ]
 
 
+def _plain_sampler_pads(prefix):
+    """The sampler buttons, for samples only. Those that take a loop too: _WAX_SAMPLERS_JS."""
+    return [
+        f"{prefix}.samplerPlay = function (i, pad, value) {{",
+        f"    var d = {prefix}.BANKS[i];",
+        "    var s = d.samplers[pad];",
+        "    if (s === undefined) {",
+        "        return;",
+        "    }",
+        '    if (engine.getValue(s, "track_loaded") === 0) {',
+        "        if (value !== 0) {",
+        "            // Nothing in the slot yet, so the press loads rather than",
+        "            // plays, which is what the hardware's own manual promises.",
+        '            engine.setValue(s, "LoadSelectedTrack", 1);',
+        "        }",
+        "        return;",
+        "    }",
+        f"    if ({prefix}.samplerHold[i]) {{",
+        "        // Trigger mode: sound for exactly as long as the pad is down.",
+        "        if (value !== 0) {",
+        '            engine.setValue(s, "cue_gotoandplay", 1);',
+        "        } else {",
+        '            engine.setValue(s, "play", 0);',
+        '            engine.setValue(s, "playposition", 0);',
+        "        }",
+        "        return;",
+        "    }",
+        "    if (value === 0) {",
+        "        return;",
+        "    }",
+        '    if (engine.getValue(s, "play") > 0) {',
+        '        engine.setValue(s, "play", 0);',
+        '        engine.setValue(s, "playposition", 0);',
+        "    } else {",
+        '        engine.setValue(s, "cue_gotoandplay", 1);',
+        "    }",
+        "};",
+        "",
+        f"{prefix}.samplerEjectSlot = function (i, pad, value) {{",
+        "    if (value === 0) {",
+        "        return;",
+        "    }",
+        f"    var s = {prefix}.BANKS[i].samplers[pad];",
+        "    if (s !== undefined) {",
+        '        engine.setValue(s, "eject", 1);',
+        '        engine.setValue(s, "eject", 0);',
+        "    }",
+        "};",
+        "",
+    ]
+
+
+def _plain_sampler_repeat(prefix):
+    return [
+        f"{prefix}.samplerToggleRepeat = function (i, value) {{",
+        "    if (value === 0) {",
+        "        return;",
+        "    }",
+        f"    var d = {prefix}.BANKS[i];",
+        '    var on = engine.getValue(d.samplers[0], "repeat") ? 0 : 1;',
+        "    for (var s = 0; s < d.samplers.length; s++) {",
+        '        engine.setValue(d.samplers[s], "repeat", on);',
+        "    }",
+        "};",
+        "",
+    ]
+
+
 def generate(profile, prefix):
     """JS for every deck's hot cue bank and sampler bank. [] if none declared."""
     decks = _decks(profile)
@@ -105,6 +173,8 @@ def generate(profile, prefix):
            "// Hot cue banks and the sampler bank behind the same buttons.",
            "// ---------------------------------------------------------------",
            ""]
+
+    wax = bool(profile.data.get("thru_wax"))
 
     # The table the handlers read. Keeping it as data rather than baking the
     # numbers into each function means a re-export is a one-line diff.
@@ -123,6 +193,12 @@ def generate(profile, prefix):
         out.append(f'        samplerPads: {list(d.get("sampler_buttons") or [])},')
         out.append(f'        samplerModeLed: {d.get("sampler_mode_led", "null")},')
         out.append(f"        bankControl: {_bank_control(d)},")
+        if profile.data.get("thru_wax"):
+            m = d.get("mixer") or {}
+            out.append("        // The channel's TRIM and fader.")
+            out.append("        mixer: ["
+                       + ", ".join(str(m.get(k, "null")) for k in ("trim", "fader"))
+                       + "],")
         out.append("    },")
     out += ["];", ""]
     out += _second_mode_table(profile, prefix)
@@ -146,6 +222,10 @@ def generate(profile, prefix):
         f"        {prefix}.hotcueHeld[i] = [];",
         f"        {prefix}.rollSet[i] = 0;",
         f"        {prefix}.rollHeld[i] = [];",
+        *([] if not profile.data.get("thru_wax") else [
+            f"        {prefix}.mixer[i] = [1, 1];",
+            f"        {prefix}.samplerHeld[i] = [];",
+        ]),
         f"        {prefix}.connectBank(i);",
         f"        {prefix}.paintBank(i);",
         "    }",
@@ -241,6 +321,13 @@ def generate(profile, prefix):
             f"        function () {{ {prefix}.paintBank(i); }});",
             '    engine.makeConnection(d.group, "wax_count",',
             f"        function () {{ {prefix}.paintCount(i); }});",
+            '    engine.makeConnection(d.group, "wax_throwing",',
+            f"        function (n) {{ {prefix}.followThrow(i, n); }});",
+            "    d.samplers.forEach(function (s) {",
+            '        engine.makeConnection(s, "wax_loop", function (beats) {',
+            f"            {prefix}.followLoop(s, beats);",
+            "        });",
+            "    });",
         ]),
         f"    {prefix}.followBankControl(i);",
         "};",
@@ -336,52 +423,7 @@ def generate(profile, prefix):
         "",
         "// --- sampler pads ----------------------------------------------",
         "",
-        f"{prefix}.samplerPlay = function (i, pad, value) {{",
-        f"    var d = {prefix}.BANKS[i];",
-        "    var s = d.samplers[pad];",
-        "    if (s === undefined) {",
-        "        return;",
-        "    }",
-        '    if (engine.getValue(s, "track_loaded") === 0) {',
-        "        if (value !== 0) {",
-        "            // Nothing in the slot yet, so the press loads rather than",
-        "            // plays, which is what the hardware's own manual promises.",
-        '            engine.setValue(s, "LoadSelectedTrack", 1);',
-        "        }",
-        "        return;",
-        "    }",
-        f"    if ({prefix}.samplerHold[i]) {{",
-        "        // Trigger mode: sound for exactly as long as the pad is down.",
-        "        if (value !== 0) {",
-        '            engine.setValue(s, "cue_gotoandplay", 1);',
-        "        } else {",
-        '            engine.setValue(s, "play", 0);',
-        '            engine.setValue(s, "playposition", 0);',
-        "        }",
-        "        return;",
-        "    }",
-        "    if (value === 0) {",
-        "        return;",
-        "    }",
-        '    if (engine.getValue(s, "play") > 0) {',
-        '        engine.setValue(s, "play", 0);',
-        '        engine.setValue(s, "playposition", 0);',
-        "    } else {",
-        '        engine.setValue(s, "cue_gotoandplay", 1);',
-        "    }",
-        "};",
-        "",
-        f"{prefix}.samplerEjectSlot = function (i, pad, value) {{",
-        "    if (value === 0) {",
-        "        return;",
-        "    }",
-        f"    var s = {prefix}.BANKS[i].samplers[pad];",
-        "    if (s !== undefined) {",
-        '        engine.setValue(s, "eject", 1);',
-        '        engine.setValue(s, "eject", 0);',
-        "    }",
-        "};",
-        "",
+        *([] if wax else _plain_sampler_pads(prefix)),
         f"{prefix}.samplerToggleHold = function (i, value) {{",
         "    if (value === 0) {",
         "        return;",
@@ -390,17 +432,7 @@ def generate(profile, prefix):
         f"    {prefix}.paintBank(i);",
         "};",
         "",
-        f"{prefix}.samplerToggleRepeat = function (i, value) {{",
-        "    if (value === 0) {",
-        "        return;",
-        "    }",
-        f"    var d = {prefix}.BANKS[i];",
-        '    var on = engine.getValue(d.samplers[0], "repeat") ? 0 : 1;',
-        "    for (var s = 0; s < d.samplers.length; s++) {",
-        '        engine.setValue(d.samplers[s], "repeat", on);',
-        "    }",
-        "};",
-        "",
+        *([] if wax else _plain_sampler_repeat(prefix)),
         f"{prefix}.samplerGain = function (i, value) {{",
         "    // Signed relative: 1..30 clockwise, 127..98 anticlockwise.",
         "    var delta = (value < 64 ? value : value - 128) / 64;",
@@ -423,6 +455,9 @@ def generate(profile, prefix):
         "};",
         "",
     ]
+
+    if wax:
+        out += _WAX_SAMPLERS_JS.replace("@P@", prefix).split("\n")[1:]
 
     out += _second_mode_js(profile, prefix)
 
@@ -467,10 +502,214 @@ def generate(profile, prefix):
             f"{prefix}.samplerGainReset{deck} = function (ch, ctrl, value) {{",
             f"    {prefix}.samplerGainReset({i}, value);",
             "};",
+            *([] if not (wax and d.get("mixer")) else [
+                f"{prefix}.mixer{deck} = function (ch, ctrl, value) {{",
+                f"    {prefix}.mixerMoved({i}, ctrl, value);",
+                "};",
+            ]),
             "",
         ]
     return out
 
+
+_WAX_SAMPLERS_JS = """
+// --- loops in the samplers ---------------------------------------
+//
+// An empty button takes the loop that the deck makes of a record: Mixxx puts it
+// into the slot, and the sampler goes on with it in place of the deck. The loop
+// stays there, and the button starts and stops it. That it starts in time with
+// what plays then, and stays so, is Mixxx's doing as well (docs/live-loop.md of
+// the appliance).
+
+@P@.samplerHeld = [];       // per deck: the buttons that are held down to play
+@P@.blinkMs = 120;
+@P@.blinkTimer = [];
+@P@.blinkOn = [];
+@P@.levels = {};    // per sampler: how loud its loop was when it was thrown
+
+@P@.samplerNumber = function (s) {
+    return parseInt(s.replace(/^\\D+/, ""), 10);
+};
+
+@P@.isLoop = function (s) {
+    return engine.getValue(s, "wax_loop") > 0;
+};
+
+// Whether Mixxx makes more of a loop than of a sample. That can be switched off.
+@P@.canThrow = function () {
+    return engine.getValue("[Wax]", "throw") > 0 && engine.getValue("[Wax]", "enabled") > 0;
+};
+
+// Whether the loop is on its way into that slot.
+@P@.isComing = function (i, s) {
+    return engine.getValue(@P@.BANKS[i].group, "wax_throwing") === @P@.samplerNumber(s);
+};
+
+@P@.samplerPlay = function (i, pad, value) {
+    var s = @P@.BANKS[i].samplers[pad];
+    if (s === undefined) {
+        return;
+    }
+    if (value === 0) {
+        @P@.samplerRelease(i, pad);
+    } else if (@P@.isComing(i, s)) {
+        return;
+    } else if (!(engine.getValue(s, "track_loaded") > 0)) {
+        @P@.samplerFill(i, s);
+    } else if (@P@.samplerHold[i]) {
+        // Trigger mode: sound for exactly as long as the pad is down.
+        @P@.samplerHeld[i][pad] = true;
+        @P@.samplerStart(s);
+    } else if (engine.getValue(s, "play") > 0 && !@P@.isSilent(s)) {
+        @P@.samplerStop(s);
+    } else {
+        @P@.samplerStart(s);
+    }
+};
+
+// Which button the mixer says is let go of depends on SHIFT and SELECT at that moment. Only what
+// a press has started ends with it: not the loop that it has thrown, for one.
+@P@.samplerRelease = function (i, pad) {
+    if (@P@.samplerHeld[i][pad]) {
+        @P@.samplerHeld[i][pad] = false;
+        @P@.samplerStop(@P@.BANKS[i].samplers[pad]);
+    }
+};
+
+// An empty slot takes the deck's loop, or else the track that is selected in the library.
+@P@.samplerFill = function (i, s) {
+    var deck = @P@.BANKS[i].group;
+    if (engine.getValue(deck, "wax_can_throw") > 0) {
+        engine.setValue(deck, "wax_throw_level", @P@.mixerLevel(i));
+        engine.setValue(deck, "wax_throw", @P@.samplerNumber(s));
+    } else if (!(engine.getValue(deck, "wax_loop_state") > 0) || !@P@.canThrow()) {
+        // With a loop that is not ready yet, or has gone to a sampler already, that is not
+        // what was meant.
+        engine.setValue(s, "LoadSelectedTrack", 1);
+    }
+};
+
+// SHIFT + button.
+@P@.samplerEjectSlot = function (i, pad, value) {
+    var s = @P@.BANKS[i].samplers[pad];
+    if (s === undefined) {
+        return;
+    }
+    if (value === 0) {
+        @P@.samplerRelease(i, pad);
+        return;
+    }
+    if (@P@.isComing(i, s)) {
+        return;     // Mixxx would load what was in it before
+    }
+    if (@P@.isLoop(s) && engine.getValue(s, "play") > 0) {
+        if (@P@.isSilent(s)) {
+            @P@.samplerStop(s);     // Mixxx does not take out what plays
+        } else if (@P@.canThrow()) {
+            // It came back between the beats of what else plays.
+            engine.setValue(s, "wax_beats_half", engine.getValue(s, "wax_beats_half") > 0 ? 0 : 1);
+            return;
+        }
+    }
+    engine.setValue(s, "eject", 1);
+    engine.setValue(s, "eject", 0);
+};
+
+@P@.samplerToggleRepeat = function (i, value) {
+    if (value === 0) {
+        return;
+    }
+    // Not those with a loop, which goes round without that.
+    var samplers = @P@.BANKS[i].samplers.filter(function (s) {
+        return !@P@.isLoop(s);
+    });
+    var on = samplers.some(function (s) {
+        return engine.getValue(s, "repeat") > 0;
+    }) ? 0 : 1;
+    samplers.forEach(function (s) {
+        engine.setValue(s, "repeat", on);
+    });
+};
+
+// The button blinks while its loop is on the way.
+@P@.followThrow = function (i, n) {
+    if (@P@.blinkTimer[i]) {
+        engine.stopTimer(@P@.blinkTimer[i]);
+    }
+    @P@.blinkTimer[i] = n > 0 ? engine.beginTimer(@P@.blinkMs, function () {
+        @P@.blinkOn[i] = !@P@.blinkOn[i];
+        @P@.paintSecondLayer(i);
+    }) : 0;
+    @P@.paintSecondLayer(i);
+};
+
+@P@.followLoop = function (s, beats) {
+    @P@.levels[s] = beats > 0 && !@P@.isSilent(s) ? engine.getValue(s, "pregain") : 1;
+};
+
+@P@.isSilent = function (s) {
+    return engine.getParameter(s, "pregain") < 1 / 64;
+};
+
+@P@.resetLevel = function (s) {
+    engine.setValue(s, "pregain", @P@.levels[s] || 1);
+};
+
+@P@.samplerStart = function (s) {
+    if (@P@.isSilent(s)) {
+        // It has been turned down to nothing, and is to be heard now.
+        @P@.resetLevel(s);
+    }
+    engine.setValue(s, "cue_gotoandplay", 1);
+};
+
+@P@.samplerStop = function (s) {
+    engine.setValue(s, "play", 0);
+    if (@P@.isLoop(s)) {
+        // The file starts before the loop, and going there would end it.
+        engine.setValue(s, "cue_gotoandstop", 1);
+    } else {
+        engine.setValue(s, "playposition", 0);
+    }
+};
+
+// -- how loud --
+
+// SHIFT + AUTO LOOP. In the middle a sampler is as loud as it was made.
+@P@.samplerTurn = function (i, value) {
+    // Signed relative: 1..30 clockwise, 127..98 anticlockwise.
+    var delta = (value < 64 ? value : value - 128) / 64;
+    @P@.BANKS[i].samplers.forEach(function (s) {
+        var p = engine.getParameter(s, "pregain") + delta;
+        engine.setParameter(s, "pregain", Math.max(0, Math.min(1, p)));
+    });
+};
+
+@P@.samplerTurnBack = function (i) {
+    @P@.BANKS[i].samplers.forEach(@P@.resetLevel);
+};
+
+// The samplers come into the mixer after its faders. To be as loud as it was, a loop has to be
+// told what those did to it: the mixer says so if CH 1 or CH 2 is lit, and only once they are
+// moved. Until then they are taken to be up. The curves are a guess between their ends. Not the
+// crossfader: which end of it is whose is to be measured first.
+@P@.mixer = [];
+@P@.mixerMoved = function (i, control, value) {
+    var which = @P@.BANKS[i].mixer.indexOf(control & 0x3F);     // SHIFT adds 64
+    if (which < 0) {
+        return;
+    }
+    var up = value / 127;
+    @P@.mixer[i][which] = which === 1 ? up * up
+        : value > 64 ? Math.pow(10, 9 / 20 * (value - 64) / 63)     // TRIM: up to 9 dB
+        : Math.pow(value / 64, 2);
+};
+
+@P@.mixerLevel = function (i) {
+    return @P@.mixer[i][0] * @P@.mixer[i][1];
+};
+
+"""
 
 _SECOND_MODE_JS = """
 // --- what SAMPLER mode does --------------------------------------
@@ -489,7 +728,7 @@ _SECOND_MODE_JS = """
 //              (lit) switches them to 1/32, 1/16, 1/8 and 1/4.
 //
 // AUTO LOOP is not part of this: the profile binds its SAMPLER-mode addresses
-// to the same loop and beatjump controls as in hot cue mode.
+// to the same loop and beatjump controls as in hot cue mode@VOLUME@.
 // Until the skin's control exists, or under a skin without it, it is sampler.
 @P@.secondMode = "sampler";
 @P@.secondModeRetryMs = 1000;
@@ -567,6 +806,7 @@ _SECOND_MODE_JS = """
             // playing and loaded look the same.
             lit = p < d.samplers.length
                 && engine.getValue(d.samplers[p], "track_loaded") > 0;
+@BLINK@
         }
         midi.sendShortMsg(status, d.samplerPads[p], lit ? 0x7F : 0x00);
     }
@@ -677,7 +917,17 @@ _SECOND_MODE_JS = """
 def _second_mode_js(profile, prefix):
     """The SAMPLER-mode dispatch, and the cue loop and loop roll modes."""
     guard = "".join(line + "\n" for line in thru_guard(profile, prefix, "d.group"))
-    return (_SECOND_MODE_JS.replace("@THRU@\n", guard)
+    blink = """\
+            if (p < d.samplers.length && @P@.blinkTimer[i]
+                    && engine.getValue(d.group, "wax_throwing") === @P@.samplerNumber(d.samplers[p])) {
+                lit = @P@.blinkOn[i];
+            }
+""" if profile.data.get("thru_wax") else ""
+    volume = """, but for SHIFT + AUTO
+// LOOP while the buttons are the samplers': that is how loud those are""" if (
+        profile.data.get("thru_wax")) else ""
+    return (_SECOND_MODE_JS.replace("@THRU@\n", guard).replace("@BLINK@\n", blink)
+            .replace("@VOLUME@", volume)
             .replace("@P@", prefix).split("\n")[1:])
 
 
@@ -764,6 +1014,20 @@ def thru_wax(profile, prefix, group, what, lines):
         return []
     return [f'    if ({prefix}.wax({group}, "{what}")) {{',
             *("        " + line for line in lines),
+            "        return;",
+            "    }"]
+
+
+def sampler_volume(profile, prefix, target, call):
+    """Lines for a function in SAMPLER mode that is about the samplers' volume as long as the
+    buttons are the samplers' (`sampler_volume` in the target). CALL is what it does, {i} the
+    deck. SHIFT + push (samplerTurnBack) on thru stays what it is for the record."""
+    if not (target.get("sampler_volume") and profile.data.get("thru_wax")):
+        return []
+    i = next(n for n, d in enumerate(_decks(profile)) if d["group"] == target["group"])
+    thru = f' && !{prefix}.onThru("{target["group"]}")' if "TurnBack" in call else ""
+    return [f'    if ({prefix}.secondMode === "sampler"{thru}) {{',
+            f"        {prefix}.{call.format(i=i)};",
             "        return;",
             "    }"]
 
