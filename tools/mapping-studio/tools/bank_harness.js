@@ -399,6 +399,107 @@ if (DJMT1.wax) {
     engine.setValue(G, "track_loaded", 0);
 }
 
+// ... and while a loop of it plays, they play its beats out of turn.
+if (DJMT1.wax) {
+    const can = (loop, count, slice) => {
+        engine.setValue(G, "wax_can_loop", loop);
+        engine.setValue(G, "wax_can_count", count);
+        engine.setValue(G, "wax_can_slice", slice);
+    };
+    const all = () => writes.filter((w) => w[0] === G).map((w) => w[1] + " " + w[2]).join();
+    const lit = () => A.hotcues.map((note) => (leds[note] ? 1 : 0)).join("");
+    const cue = (n, v) => DJMT1["hotcueA" + n](0, A.hotcues[n - 1], v, 0x90);
+    engine.setValue(G, "track_loaded", 1);
+    engine.setValue(G, "passthrough", 1);
+    engine.setValue(G, "wax_count", 2);
+    engine.setValue(G, "wax_slice", 0);
+    can(1, 1, 0);
+    check("a record and no loop: the lights count", lit() === "0100");
+    can(1, 1, 1);
+    engine.setValue(G, "wax_slice", 3);
+    check("a loop plays: they show which of its beats is heard", lit() === "0010");
+    engine.setValue(G, "wax_count", 3);
+    engine.setValue(G, "wax_count", 4);
+    check("... and not which one the record is at", lit() === "0010");
+    writes.length = 0;
+    cue(3, 127);
+    check("hot cue 3 plays the loop's third beat, and does not count", all() === "wax_slice_3 1");
+    cue(3, 0);
+    check("... until it is let go of", all() === "wax_slice_3 1,wax_slice_3 0");
+    writes.length = 0;
+    cue(1, 127);
+    cue(4, 127);
+    cue(1, 0);
+    cue(4, 0);
+    check("... two of them at once", all() === "wax_slice_1 1,wax_slice_4 1,wax_slice_1 0,wax_slice_4 0");
+    // What the mixer sends as a button is let go of depends on SHIFT, and on SELECT.
+    for (const mode of [0, 1, 2]) {
+        engine.setValue(SKIN, "pad_mode", mode);
+        for (const [how, note, fn] of [["", A.hotcues[1], "hotcueA2"], ["with SHIFT", A.hotcues[1] + 64, "hotcueA2Clear"],
+            ["after SELECT", A.samplerPads[1], "samplerA2"], ["after SELECT, with SHIFT", A.samplerPads[1] + 64, "samplerA2Eject"]]) {
+            writes.length = 0;
+            cue(2, 127);
+            DJMT1[fn](0, note, 0, 0x90);
+            DJMT1[fn](0, note, 0, 0x90);
+            check("... let go of " + (how || "as it was pressed") + " (" + DJMT1.secondMode + "), and once", all() === "wax_slice_2 1,wax_slice_2 0");
+        }
+    }
+    engine.setValue(SKIN, "pad_mode", 0);
+    for (const [what, end] of [["the loop ends", () => can(1, 1, 0)], ["thru ends", () => { can(0, 0, 0); engine.setValue(G, "passthrough", 0); }]]) {
+        cue(2, 127);
+        end();
+        writes.length = 0;
+        cue(2, 0);
+        check(what + " while it is held: it is let go of like any other", all() === "wax_slice_2 0");
+        engine.setValue(G, "passthrough", 1);
+        can(1, 1, 1);
+    }
+    writes.length = 0;
+    DJMT1.hotcueA1Clear(0, 0, 127);
+    DJMT1.hotcueA1Clear(0, 0, 0);
+    check("SHIFT + hot cue 1 corrects the beat, as without a loop", all() === "wax_beats_half 1,wax_beats_half 0");
+    can(1, 1, 0);
+    check("the loop is over: the lights count again", lit() === "0001");
+    writes.length = 0;
+    cue(2, 127);
+    cue(2, 0);
+    check("... and the buttons do", all() === "wax_count_set 2");
+    // Either can be switched off without the other.
+    engine.setValue(G, "hotcue_1_status", 0);
+    engine.setValue(G, "hotcue_2_status", 1);
+    can(1, 0, 1);
+    check("the count is off, and a loop plays: the lights are the loop's", lit() === "0010");
+    writes.length = 0;
+    cue(4, 127);
+    cue(4, 0);
+    check("... and so are the buttons", all() === "wax_slice_4 1,wax_slice_4 0");
+    can(1, 0, 0);
+    check("... after that the lights are the hot cues'", lit() === "0100");
+    writes.length = 0;
+    cue(4, 127);
+    cue(4, 0);
+    check("... and the buttons do nothing", all() === "");
+    // The mapping is loaded again, or the mixer is unplugged: nobody will let go of them then.
+    can(1, 1, 1);
+    cue(1, 127);
+    cue(3, 127);
+    cue(3, 0);
+    cue(4, 127);
+    writes.length = 0;
+    DJMT1.shutdownBanks();
+    check("the mapping ends while two are held: they are let go of", all() === "wax_slice_1 0,wax_slice_4 0");
+    writes.length = 0;
+    DJMT1.shutdownBanks();
+    check("... once", all() === "");
+    can(0, 0, 0);
+    engine.setValue(G, "passthrough", 0);
+    writes.length = 0;
+    cue(2, 127);
+    cue(2, 0);
+    check("off thru they are the track's hot cues", all() === "hotcue_2_activate 1,hotcue_2_activate 0");
+    engine.setValue(G, "track_loaded", 0);
+}
+
 // ... and its samplers: an empty button takes the loop that the deck makes of the record.
 if (DJMT1.wax) {
     const [S1, S2, S3] = A.samplers;

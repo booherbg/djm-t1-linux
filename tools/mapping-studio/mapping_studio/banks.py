@@ -176,6 +176,9 @@ def generate(profile, prefix):
 
     wax = bool(profile.data.get("thru_wax"))
 
+    def slice_release(indent):
+        return [f"{indent}{prefix}.sliceRelease(i, pad);"] if wax else []
+
     # The table the handlers read. Keeping it as data rather than baking the
     # numbers into each function means a re-export is a one-line diff.
     out.append(f"{prefix}.BANKS = [")
@@ -225,6 +228,7 @@ def generate(profile, prefix):
         *([] if not profile.data.get("thru_wax") else [
             f"        {prefix}.mixer[i] = [1, 1];",
             f"        {prefix}.samplerHeld[i] = [];",
+            f"        {prefix}.sliceHeld[i] = [];",
         ]),
         f"        {prefix}.connectBank(i);",
         f"        {prefix}.paintBank(i);",
@@ -284,6 +288,8 @@ def generate(profile, prefix):
         f"    for (var i = 0; i < {prefix}.BANKS.length; i++) {{",
         f"        var d = {prefix}.BANKS[i];",
         "        for (var p = 0; p < d.hotcues.length; p++) {",
+        # A pad that is held now would stay held in Mixxx.
+        *([f"            {prefix}.sliceRelease(i, p);"] if wax else []),
         "            midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], 0);",
         "        }",
         "        for (var s = 0; s < d.samplerPads.length; s++) {",
@@ -317,10 +323,12 @@ def generate(profile, prefix):
         '    engine.makeConnection(d.group, "loop_enabled",',
         f"        function () {{ {prefix}.paintBank(i); }});",
         *([] if not profile.data.get("thru_wax") else [
-            '    engine.makeConnection(d.group, "wax_can_count",',
-            f"        function () {{ {prefix}.paintBank(i); }});",
-            '    engine.makeConnection(d.group, "wax_count",',
-            f"        function () {{ {prefix}.paintCount(i); }});",
+            '    ["wax_can_count", "wax_can_slice"].forEach(function (k) {',
+            f"        engine.makeConnection(d.group, k, function () {{ {prefix}.paintBank(i); }});",
+            "    });",
+            '    ["wax_count", "wax_slice"].forEach(function (k) {',
+            f"        engine.makeConnection(d.group, k, function () {{ {prefix}.paintCount(i); }});",
+            "    });",
             '    engine.makeConnection(d.group, "wax_throwing",',
             f"        function (n) {{ {prefix}.followThrow(i, n); }});",
             "    d.samplers.forEach(function (s) {",
@@ -333,14 +341,16 @@ def generate(profile, prefix):
         "};",
         "",
         *([] if not profile.data.get("thru_wax") else [
-            "// On thru the hot cue lights count the record's beats, 1 to 4. Returns",
-            "// whether they do.",
+            "// On thru the hot cue lights count the record's beats, 1 to 4, and while a",
+            "// loop of it plays, those of the loop as they are heard. Returns whether they",
+            "// do either.",
             f"{prefix}.paintCount = function (i) {{",
             f"    var d = {prefix}.BANKS[i];",
-            f'    if (!{prefix}.wax(d.group, "count")) {{',
+            f'    var slices = {prefix}.wax(d.group, "slice");',
+            f'    if (!slices && !{prefix}.wax(d.group, "count")) {{',
             "        return false;",
             "    }",
-            '    var count = engine.getValue(d.group, "wax_count");',
+            '    var count = engine.getValue(d.group, slices ? "wax_slice" : "wax_count");',
             "    for (var p = 0; p < d.hotcues.length; p++) {",
             "        midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], count === p + 1 ? 0x7F : 0x00);",
             "    }",
@@ -371,6 +381,7 @@ def generate(profile, prefix):
         f"    {prefix}.paintSecondLayer(i);",
         "};",
         "",
+        *([] if not wax else _SLICES_JS.replace("@P@", prefix).split("\n")[1:]),
         "// --- hot cue pads ----------------------------------------------",
         "",
         "// Press and release go to Mixxx as they happen, which is what makes",
@@ -381,6 +392,7 @@ def generate(profile, prefix):
         f"{prefix}.hotcuePress = function (i, pad, value) {{",
         f"    var d = {prefix}.BANKS[i];",
         "    if (value === 0) {",
+        *slice_release("        "),
         f"        var held = {prefix}.hotcueHeld[i][pad];",
         "        if (held) {",
         f"            {prefix}.hotcueHeld[i][pad] = 0;",
@@ -389,8 +401,10 @@ def generate(profile, prefix):
         "        return;",
         "    }",
         *thru_guard(profile, prefix, "d.group", [
-            "// This beat is number so and so.",
-            f'if ({prefix}.wax(d.group, "count")) {{',
+            f'if ({prefix}.wax(d.group, "slice")) {{',
+            f"    {prefix}.slicePress(i, pad);",
+            f'}} else if ({prefix}.wax(d.group, "count")) {{',
+            "    // This beat is number so and so.",
             '    engine.setValue(d.group, "wax_count_set", pad + 1);',
             "}"]),
         f"    var n = {prefix}.bank[i] * d.perBank + pad + 1;",
@@ -400,6 +414,7 @@ def generate(profile, prefix):
         "",
         f"{prefix}.hotcueClear = function (i, pad, value) {{",
         "    if (value === 0) {",
+        *slice_release("        "),
         "        return;",
         "    }",
         f"    var d = {prefix}.BANKS[i];",
@@ -511,6 +526,28 @@ def generate(profile, prefix):
         ]
     return out
 
+
+_SLICES_JS = """
+// --- the beats of a loop, out of turn ----------------------------
+//
+// While a loop of a record plays, the four hot cue buttons are its beats. What a press does with
+// them is chosen on the options page, and Mixxx does it.
+@P@.sliceHeld = [];     // per deck: those that are held down
+
+@P@.slicePress = function (i, pad) {
+    @P@.sliceHeld[i][pad] = true;
+    engine.setValue(@P@.BANKS[i].group, "wax_slice_" + (pad + 1), 1);
+};
+
+// Which button the mixer says is let go of depends on SHIFT and SELECT at that moment, so
+// whichever it is comes here.
+@P@.sliceRelease = function (i, pad) {
+    if (@P@.sliceHeld[i][pad]) {
+        @P@.sliceHeld[i][pad] = false;
+        engine.setValue(@P@.BANKS[i].group, "wax_slice_" + (pad + 1), 0);
+    }
+};
+"""
 
 _WAX_SAMPLERS_JS = """
 // --- loops in the samplers ---------------------------------------
@@ -866,6 +903,7 @@ _SECOND_MODE_JS = """
 };
 
 @P@.samplerPress = function (i, pad, value) {
+@RELEASE@
     if (@P@.secondMode === "cueloop") {
         @P@.cueLoopPress(i, pad, value);
     } else if (@P@.secondMode === "looproll") {
@@ -877,6 +915,7 @@ _SECOND_MODE_JS = """
 
 // SHIFT + button.
 @P@.samplerEject = function (i, pad, value) {
+@RELEASE@
     if (@P@.secondMode === "cueloop") {
         @P@.hotcueClear(i, pad, value);
     } else if (@P@.secondMode === "sampler") {
@@ -926,7 +965,13 @@ def _second_mode_js(profile, prefix):
     volume = """, but for SHIFT + AUTO
 // LOOP while the buttons are the samplers': that is how loud those are""" if (
         profile.data.get("thru_wax")) else ""
+    release = """\
+    if (value === 0) {
+        @P@.sliceRelease(i, pad);
+    }
+""" if profile.data.get("thru_wax") else ""
     return (_SECOND_MODE_JS.replace("@THRU@\n", guard).replace("@BLINK@\n", blink)
+            .replace("@RELEASE@\n", release)
             .replace("@VOLUME@", volume)
             .replace("@P@", prefix).split("\n")[1:])
 

@@ -3,7 +3,7 @@
 //
 // Controller: DJM-T1_Custom
 // Layer:      base
-// Generated:  2026-12-25
+// Generated:  2026-12-26
 
 var DJMT1 = {};
 
@@ -195,6 +195,7 @@ DJMT1.initBanks = function () {
         DJMT1.rollHeld[i] = [];
         DJMT1.mixer[i] = [1, 1];
         DJMT1.samplerHeld[i] = [];
+        DJMT1.sliceHeld[i] = [];
         DJMT1.connectBank(i);
         DJMT1.paintBank(i);
     }
@@ -253,6 +254,7 @@ DJMT1.shutdownBanks = function () {
     for (var i = 0; i < DJMT1.BANKS.length; i++) {
         var d = DJMT1.BANKS[i];
         for (var p = 0; p < d.hotcues.length; p++) {
+            DJMT1.sliceRelease(i, p);
             midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], 0);
         }
         for (var s = 0; s < d.samplerPads.length; s++) {
@@ -285,10 +287,12 @@ DJMT1.connectBank = function (i) {
     }
     engine.makeConnection(d.group, "loop_enabled",
         function () { DJMT1.paintBank(i); });
-    engine.makeConnection(d.group, "wax_can_count",
-        function () { DJMT1.paintBank(i); });
-    engine.makeConnection(d.group, "wax_count",
-        function () { DJMT1.paintCount(i); });
+    ["wax_can_count", "wax_can_slice"].forEach(function (k) {
+        engine.makeConnection(d.group, k, function () { DJMT1.paintBank(i); });
+    });
+    ["wax_count", "wax_slice"].forEach(function (k) {
+        engine.makeConnection(d.group, k, function () { DJMT1.paintCount(i); });
+    });
     engine.makeConnection(d.group, "wax_throwing",
         function (n) { DJMT1.followThrow(i, n); });
     d.samplers.forEach(function (s) {
@@ -299,14 +303,16 @@ DJMT1.connectBank = function (i) {
     DJMT1.followBankControl(i);
 };
 
-// On thru the hot cue lights count the record's beats, 1 to 4. Returns
-// whether they do.
+// On thru the hot cue lights count the record's beats, 1 to 4, and while a
+// loop of it plays, those of the loop as they are heard. Returns whether they
+// do either.
 DJMT1.paintCount = function (i) {
     var d = DJMT1.BANKS[i];
-    if (!DJMT1.wax(d.group, "count")) {
+    var slices = DJMT1.wax(d.group, "slice");
+    if (!slices && !DJMT1.wax(d.group, "count")) {
         return false;
     }
-    var count = engine.getValue(d.group, "wax_count");
+    var count = engine.getValue(d.group, slices ? "wax_slice" : "wax_count");
     for (var p = 0; p < d.hotcues.length; p++) {
         midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], count === p + 1 ? 0x7F : 0x00);
     }
@@ -334,6 +340,26 @@ DJMT1.paintBank = function (i) {
     DJMT1.paintSecondLayer(i);
 };
 
+// --- the beats of a loop, out of turn ----------------------------
+//
+// While a loop of a record plays, the four hot cue buttons are its beats. What a press does with
+// them is chosen on the options page, and Mixxx does it.
+DJMT1.sliceHeld = [];     // per deck: those that are held down
+
+DJMT1.slicePress = function (i, pad) {
+    DJMT1.sliceHeld[i][pad] = true;
+    engine.setValue(DJMT1.BANKS[i].group, "wax_slice_" + (pad + 1), 1);
+};
+
+// Which button the mixer says is let go of depends on SHIFT and SELECT at that moment, so
+// whichever it is comes here.
+DJMT1.sliceRelease = function (i, pad) {
+    if (DJMT1.sliceHeld[i][pad]) {
+        DJMT1.sliceHeld[i][pad] = false;
+        engine.setValue(DJMT1.BANKS[i].group, "wax_slice_" + (pad + 1), 0);
+    }
+};
+
 // --- hot cue pads ----------------------------------------------
 
 // Press and release go to Mixxx as they happen, which is what makes
@@ -344,6 +370,7 @@ DJMT1.paintBank = function (i) {
 DJMT1.hotcuePress = function (i, pad, value) {
     var d = DJMT1.BANKS[i];
     if (value === 0) {
+        DJMT1.sliceRelease(i, pad);
         var held = DJMT1.hotcueHeld[i][pad];
         if (held) {
             DJMT1.hotcueHeld[i][pad] = 0;
@@ -352,8 +379,10 @@ DJMT1.hotcuePress = function (i, pad, value) {
         return;
     }
     if (DJMT1.onThru(d.group)) {
-        // This beat is number so and so.
-        if (DJMT1.wax(d.group, "count")) {
+        if (DJMT1.wax(d.group, "slice")) {
+            DJMT1.slicePress(i, pad);
+        } else if (DJMT1.wax(d.group, "count")) {
+            // This beat is number so and so.
             engine.setValue(d.group, "wax_count_set", pad + 1);
         }
         return;
@@ -365,6 +394,7 @@ DJMT1.hotcuePress = function (i, pad, value) {
 
 DJMT1.hotcueClear = function (i, pad, value) {
     if (value === 0) {
+        DJMT1.sliceRelease(i, pad);
         return;
     }
     var d = DJMT1.BANKS[i];
@@ -778,6 +808,9 @@ DJMT1.rollPress = function (i, pad, value) {
 };
 
 DJMT1.samplerPress = function (i, pad, value) {
+    if (value === 0) {
+        DJMT1.sliceRelease(i, pad);
+    }
     if (DJMT1.secondMode === "cueloop") {
         DJMT1.cueLoopPress(i, pad, value);
     } else if (DJMT1.secondMode === "looproll") {
@@ -789,6 +822,9 @@ DJMT1.samplerPress = function (i, pad, value) {
 
 // SHIFT + button.
 DJMT1.samplerEject = function (i, pad, value) {
+    if (value === 0) {
+        DJMT1.sliceRelease(i, pad);
+    }
     if (DJMT1.secondMode === "cueloop") {
         DJMT1.hotcueClear(i, pad, value);
     } else if (DJMT1.secondMode === "sampler") {
