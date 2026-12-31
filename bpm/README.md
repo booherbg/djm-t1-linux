@@ -114,16 +114,26 @@ lags are noise.
   away the tempo hardly moves. When it is back the analysis starts again from
   its last 5 s, and when it was away for longer than `--hold`, the same tempo
   is looked for first. After 90 s the music may have changed for good, and all
-  of this ends. So a next record at exactly two thirds (three quarters, four
-  fifths...) of the last one, let in without the needle up for three seconds, can
-  take that long to be found; one at any other tempo is as quick as ever.
+  of this ends, or as soon as the music stops.
+- **A stop**: a second with nothing in it but the groove, 33 dB below the music's
+  peaks above 300 Hz (the rumble is below that), or a moment with the needle up.
+  The same track can go on after it, or the next one. So the tempo is still held,
+  and is the first to be tried when there is music again, on what comes from then
+  on alone. If it does not fit, or another fits a third better, the other is taken
+  as soon as it would be on a new record. A second like that never gets a tempo of
+  its own, so the run-out groove has none.
+- **One track running into the next**, with no stop: after 5 s without its beat
+  the tempo is followed no more than 2% up or down, unless what is there is the
+  best fit of all. A part of the next track's tempo can be near the old one.
 - **Timecode**: a control record is a 1 kHz tone, left and right equally loud
   and a quarter cycle apart. A second in which 60% of the spectra are one tone
   between 250 Hz and 3 kHz, and the two channels are uncorrelated, is
   timecode; the state then lasts until two seconds pass without either.
 - **Not a beat**: a score counts only as far as the curve repeats at the beat
   itself and not just at a multiple. The click of a run-out groove, once per
-  turn, would otherwise read 100.00 at 33 rpm.
+  turn, would otherwise read 100.00 at 33 rpm. In drum and bass next to nothing
+  repeats after one beat, but it does after a half and after two, and those two
+  together count as well. In a run-out groove they do not repeat either.
 
 ## Is the needle down?
 
@@ -253,6 +263,43 @@ What still fails, and what got worse:
 
 For these there is the hint (below).
 
+### The next track, and a stop in the music
+
+The box's owner, on 31 December 2026: a drum and bass track after a house
+track, on the same side with the needle down in between, "coming in at half
+step but then the loops are all a bit off". It read 116.5 for as long as it was
+watched; the track is 87.4, and 116.5 is four thirds of that, near the 122.7
+of the track before.
+
+So 523 tracks of 93 genres (Free Music Archive) were each played after another
+one, with the hiss of the owner's groove under them, up to 4% faster or slower
+than they are, in seven situations. What is right was measured a third way,
+from the beats that a neural network (beat_this) heard. These are the 139
+with the steadiest beat; half and double count as right. The seconds are the
+75 after the change, those before the first reading among them.
+
+| what comes | seconds right, before | now | first right reading, half and 80% of the tracks, before | now | never right, before | now |
+|---|---|---|---|---|---|---|
+| another record, the needle up for 3 s | 82.0% | 83.3% | 6, 18 s | 6, 17 s | 5 | 3 |
+| the next track, 5 to 20 s of groove between | 66.8% | 83.1% | 11, 48 s | 6, 14 s | 23 | 2 |
+| the next track, 1.8 to 4 s of groove between | 71.2% | 81.2% | 12, 23 s | 6, 16 s | 14 | 3 |
+| the needle moved to another track within 2.2 s | 66.3% | 83.7% | 13, 54 s | 7, 12 s | 23 | 3 |
+| the next track with nothing between | 66.3% | 69.8% | 14, 40 s | 13, 29 s | 20 | 17 |
+| the same track, after a stop of 2 to 6 s in it | 93.3% | 94.3% | 0 s | 0 s | 5 | 3 |
+| the same track, after the record was held | 93.5% | 94.5% | 0 s | 0 s | 4 | 3 |
+
+- **One track running into the next** is still slow: nothing says that there is
+  another one. On a record that is rare, but for a mix that was pressed on one.
+- **A tempo that wanders** is read no better than it is played: 167 tracks that
+  are steady for more than half of their length had 48 to 62% of these seconds
+  right with another track before them, 217 that are steady for less 18 to 23%.
+- The owner's own music (117 songs, 675 starts from six places each) reads as
+  before: 86.4% of all seconds right (86.2), 1.1% wrong (1.0).
+- In 2 h 15 min of the owner's records on the mixer, side ends and needle lifts
+  and all, the two differ in the places where they should, and no run-out groove
+  gets a tempo. The first try at drum and bass gave some of them 133.33: the
+  click of a turn has an echo in it, half a beat later.
+
 ### Worn records, the pitch fader, and what is not music
 
 Degraded to resemble a record, the held-out set gives, before and now:
@@ -274,9 +321,9 @@ were right before it (before: 45); the slowest took 27 s up and 29 s down
 
 Ten minutes each of surface noise from -58 to -30 dBFS with up to 100 clicks a
 second, run-out grooves at 33 and 45, and a synthetic control record (clean,
-noisy, quiet, scratched, at 45) never locked, before or now. None of this has
-yet been run on the mixer itself with a real record: the levels, the phono
-stage's noise and a real control record are assumptions.
+noisy, quiet, scratched, at 45) never locked, before or now. The levels were
+guesses then. Real records and run-out grooves have been recorded on the mixer
+since (above); a real control record has not.
 
 Cost: 0.47 s of CPU for 181 s of six-channel audio with music on both decks on
 an Apple M5 core, 0.26% of it; the first version took 0.79 s on the same core

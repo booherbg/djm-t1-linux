@@ -91,6 +91,9 @@ BREAKS = {
     "ghosts": [("x.x.......xx....", "....x..o.o..x..o", "x.x.x.x.x.x.x.x.", "x.........x....."),
                ("x.x.......x.....", "....x..o.o..o.x.", "x.x.x.x.x.x.x.x.", "x.........x.....")],
     "half time": [("x.........o.....", "........x.......", "x.x.x.x.x.x.x.x.", "x.....x.........")],
+    # drum and bass, two of its bars to a line: kick on one and the "and" of three
+    "two step": [("x....x..x....x..", "..x...x...x...x.", "x.x.x.x.x.x.x.x.", "x....x..x......."),
+                 ("x....x..x....x..", "..x...x...x..ox.", "x.x.x.x.x.x.x.x.", "x....x....x.....")],
     "12/8": [("x.....x.....", "...x.....x..", "xoxxoxxoxxox", "x.....x....x")],
     "four": [("x...x...x...x...", "....x.......x...", "..x...x...x...x.", "x.......x.......")],
     "none": [("." * 16,) * 4],
@@ -336,6 +339,57 @@ class Detector(unittest.TestCase):
         self.assert_tempo(lines[:60], 120.0)
         self.assert_tempo(lines[78:], 133.0, lock_by=1)
 
+    def test_the_next_track_on_the_same_side(self):
+        # House, the groove between two tracks, and drum and bass at 174.9. The needle stays
+        # down. Four thirds of what that reads fit it as well, and they are nearer to the
+        # house: it went on with 116.6, for as long as the owner's record played.
+        for old in (122.7, 118.0):
+            for gap in (3, 18):
+                with self.subTest(before=old, gap=gap):
+                    audio = drums(old, 40) + groove(gap) + breaks("two step", 87.45, 30)
+                    lines = self.stereo(audio)
+                    self.assert_tempo(lines[:40 + gap], old)
+                    told = {round(b) for s, b, _, _ in lines[40 + gap:] if s == "locked"}
+                    self.assertEqual(told, {round(old), 87})
+                    self.assert_tempo(lines[40 + gap + 10:], 87.45, lock_by=1)
+
+    def test_a_part_of_the_tempo_before(self):
+        # A tempo that has proven itself is not given up for three quarters of it. But that is
+        # said of one track, and here comes another: after the groove between two, and after
+        # the needle was moved, as quickly as a DJ does that.
+        for name, between in (("gap", groove(4)), ("lifted", hand(1.5))):
+            for share in (3 / 4, 4 / 5, 2 / 3):
+                with self.subTest(name, share=share):
+                    lines = self.stereo(drums(130.0, 45) + between + drums(130.0 * share, 30, seed=5))
+                    start = 45 + len(between) // RATE + 1
+                    self.assert_tempo(lines[start + 10:], 130.0 * share, lock_by=1)
+
+    def test_a_stop_in_the_music_keeps_the_tempo(self):
+        # The same track goes on after three seconds of nothing, or of a hand on the record.
+        for name, between in (("stop", groove(3)), ("held", hand(1.5))):
+            with self.subTest(name):
+                lines = self.stereo(drums(128.0, 40) + between + drums(128.0, 25, seed=5))
+                self.assertEqual({s for s, *_ in lines[12:]}, {"locked"})
+                self.assert_tempo(lines[12:], 128.0, lock_by=1)
+
+    def test_a_line_in_threes_after_a_stop(self):
+        # ... and goes on with a figure that fits two thirds of its tempo somewhat better.
+        audio = drums(128.0, 40) + groove(3) + breaks("four", 128.0, 12, three=0.2) + drums(128.0, 15)
+        self.assert_tempo(self.stereo(audio)[12:], 128.0, lock_by=1)
+
+    def test_the_run_out_groove_has_no_tempo(self):
+        lines = self.stereo(drums(128.0, 30) + groove(45))
+        self.assertEqual([s for s, *_ in lines[-10:]], ["listening"] * 10)
+
+    def test_the_pitch_fader_in_a_long_breakdown(self):
+        # Twelve seconds without a beat, and somebody has touched the fader meanwhile.
+        for share in (1.012, 1.045, 0.95):
+            with self.subTest(share=share):
+                audio = drums(128.0, 40) + pad(12) + drums(128.0 * share, 20, seed=7)
+                lines = self.stereo(audio)
+                self.assert_tempo(lines[:52], 128.0)
+                self.assert_tempo(lines[59:], 128.0 * share, lock_by=1, tol=0.5)
+
     def test_quiet_noisy_record(self):
         audio = mix(drums(126.0, 25, level_db=-36), noise(25, -62, crackle_per_s=2))
         self.assert_tempo(self.stereo(audio), 126.0)
@@ -400,6 +454,20 @@ class Detector(unittest.TestCase):
     def test_surface_noise_never_locks(self):
         self.assert_never_locks(self.stereo(noise(90, -48, crackle_per_s=4)), "listening")
 
+    def test_a_run_out_groove_never_gets_a_tempo(self):
+        # It repeats with every turn, and nothing else in it does, but for a second tick an
+        # eighth of a turn after the first. On the owner's records that read 133.33.
+        for turn in (1.8, 60 / 45):
+            with self.subTest(turn=turn):
+                rng = random.Random(8)
+                audio = groove(75)
+                for k in range(int(75 / turn)):
+                    for part, amp in ((0, 0.02), (1 / 8, 0.011)):
+                        at = int((k + part) * turn * RATE)
+                        for i in range(min(240, len(audio) - at)):
+                            audio[at + i] += amp * (rng.random() * 2 - 1) * math.exp(-i / 60.0)
+                self.assert_never_locks(self.stereo(audio), "listening")
+
     def test_timecode_never_gets_a_tempo(self):
         for pitch in (1.0, 0.92, 1.08, 1.35):
             with self.subTest(pitch=pitch):
@@ -455,6 +523,10 @@ def run_beats(mono, *args):
     return [line.split() for line in out.decode().splitlines()]
 
 
+def l_is_state(line):
+    return line[1] not in ("beat", "hit", "key")
+
+
 @unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
 class Beats(unittest.TestCase):
     """--beats: where the beats fall, and starting again on a signal."""
@@ -476,6 +548,22 @@ class Beats(unittest.TestCase):
                 self.assertLess(abs(err), 6, f"{bpm} BPM: a beat {err:.1f} ms off the kick")
             for a, b in zip(at, at[1:]):
                 self.assertLess(abs((b - a) * bpm / 60 - 1), 0.05)
+
+    def test_beats_land_on_the_next_track_s_kick(self):
+        # The needle stays down. From the first beat at the new tempo on, not some seconds later.
+        for old, new in ((122.7, 97.5), (100.0, 128.0)):
+            for start in (0.2, 0.7):
+                with self.subTest(old=old, new=new, start=start):
+                    audio = drums(old, 25) + groove(4) + drums(new, 25, start_beat=start, seed=5)
+                    lines = run_beats(audio)
+                    from_s = next(i for i, l in enumerate(x for x in lines if l_is_state(x))
+                                  if i > 29 and abs(float(l[2]) - new) < 0.3) + 1
+                    self.assertLess(from_s, 29 + 12)
+                    at = [float(l[2]) - 29 for l in lines if l[1] == "beat" and float(l[2]) > from_s]
+                    self.assertGreater(len(at), 12 * new / 60)
+                    for t in at:
+                        err = ((t * new / 60 - start + 0.5) % 1 - 0.5) * 60000 / new
+                        self.assertLess(abs(err), 12, f"a beat {err:.1f} ms off the kick, {t:.1f} s into it")
 
     def test_lead_moves_the_line_not_the_time(self):
         audio = drums(120, 20)
