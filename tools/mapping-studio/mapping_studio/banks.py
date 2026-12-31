@@ -196,7 +196,8 @@ def generate(profile, prefix):
         out.append(f'        samplerPads: {list(d.get("sampler_buttons") or [])},')
         out.append(f'        samplerModeLed: {d.get("sampler_mode_led", "null")},')
         out.append(f"        bankControl: {_bank_control(d)},")
-        if profile.data.get("thru_wax"):
+        if wax:
+            out.append(f'        cueLed: {d.get("cue_led", "null")},')
             m = d.get("mixer") or {}
             out.append("        // The channel's TRIM and fader.")
             out.append("        mixer: ["
@@ -301,6 +302,11 @@ def generate(profile, prefix):
         "        if (d.samplerModeLed !== null) {",
         "            midi.sendShortMsg(0x90 | d.channel, d.samplerModeLed, 0);",
         "        }",
+        *([] if not wax else [
+            "        if (d.cueLed !== null) {",
+            "            midi.sendShortMsg(0x90 | d.channel, d.cueLed, 0);",
+            "        }",
+        ]),
         "    }",
         "};",
         "",
@@ -329,6 +335,9 @@ def generate(profile, prefix):
             '    ["wax_count", "wax_slice"].forEach(function (k) {',
             f"        engine.makeConnection(d.group, k, function () {{ {prefix}.paintCount(i); }});",
             "    });",
+            "    if (d.cueLed !== null) {",
+            f'        engine.makeConnection(d.group, "cue_indicator", function () {{ {prefix}.paintCue(i); }});',
+            "    }",
             '    engine.makeConnection(d.group, "wax_throwing",',
             f"        function (n) {{ {prefix}.followThrow(i, n); }});",
             "    d.samplers.forEach(function (s) {",
@@ -341,16 +350,35 @@ def generate(profile, prefix):
         "};",
         "",
         *([] if not profile.data.get("thru_wax") else [
-            "// On thru the hot cue lights count the record's beats, 1 to 4, and while a",
-            "// loop of it plays, those of the loop as they are heard. Returns whether they",
-            "// do either.",
+            "// On thru, which beat of the bar is heard, 1 to 4: the record's, and while a",
+            "// loop of it plays, the loop's. -1 if nobody counts.",
+            f"{prefix}.beatHeard = function (group) {{",
+            f'    if ({prefix}.wax(group, "slice")) {{',
+            '        return engine.getValue(group, "wax_slice");',
+            "    }",
+            f'    return {prefix}.wax(group, "count") ? engine.getValue(group, "wax_count") : -1;',
+            "};",
+            "",
+            "// CUE's light is on at the one, which is what CUE sets on thru. Otherwise it is",
+            "// the light that Mixxx has for the track's cue.",
+            f"{prefix}.paintCue = function (i) {{",
+            f"    var d = {prefix}.BANKS[i];",
+            "    if (d.cueLed === null) {",
+            "        return;",
+            "    }",
+            f'    var on = {prefix}.wax(d.group, "count") ? {prefix}.beatHeard(d.group) === 1',
+            '        : engine.getValue(d.group, "cue_indicator") > 0;',
+            "    midi.sendShortMsg(0x90 | d.channel, d.cueLed, on ? 0x7F : 0x00);",
+            "};",
+            "",
+            "// The hot cue lights show the beat that is heard. Returns whether they do.",
             f"{prefix}.paintCount = function (i) {{",
             f"    var d = {prefix}.BANKS[i];",
-            f'    var slices = {prefix}.wax(d.group, "slice");',
-            f'    if (!slices && !{prefix}.wax(d.group, "count")) {{',
+            f"    var count = {prefix}.beatHeard(d.group);",
+            f"    {prefix}.paintCue(i);",
+            "    if (count < 0) {",
             "        return false;",
             "    }",
-            '    var count = engine.getValue(d.group, slices ? "wax_slice" : "wax_count");',
             "    for (var p = 0; p < d.hotcues.length; p++) {",
             "        midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], count === p + 1 ? 0x7F : 0x00);",
             "    }",
@@ -1159,7 +1187,8 @@ def generate_actions(profile, prefix):
 
     With `momentary` the press and the release go through as they are, for a
     button that is only here because of the thru guard. `on_thru` names a control
-    that a press flips instead while the deck is on thru or has no track.
+    that a press flips instead while the deck is on thru or has no track, `wax` what
+    a press does for the record there: [what Mixxx has to be able to, control, value].
     """
     actions = profile.data.get("actions") or []
     if not actions:
@@ -1178,7 +1207,13 @@ def generate_actions(profile, prefix):
                         f'            engine.getValue("{tg}", "{tk}") > 0 ? 0 : 1);',
                         "        return;", "    }"]
             else:
-                out += [f'    if (down && {prefix}.onThru("{g}")) {{', "        return;", "    }"]
+                record = a.get("wax") if profile.data.get("thru_wax") else None
+                out += [f'    if (down && {prefix}.onThru("{g}")) {{',
+                        *([] if not record else [
+                            f'        if ({prefix}.wax("{g}", "{record[0]}")) {{',
+                            f'            engine.setValue("{g}", "{record[1]}", {record[2]});',
+                            "        }"]),
+                        "        return;", "    }"]
             out += [f'    engine.setValue("{g}", "{k}", down ? 1 : 0);', "};", ""]
             continue
         out += [

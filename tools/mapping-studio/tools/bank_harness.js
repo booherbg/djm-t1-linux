@@ -337,6 +337,7 @@ if (DJMT1.wax) {
     engine.setValue(G, "wax_loop_size", 4);
     const last = (k) => { const w = wrote(G, k); return w.length ? w[w.length - 1][2] : undefined; };
     const toTrack = () => writes.filter((w) => w[0] === G && w[2] !== 0 && !/^(wax_|passthrough$)/.test(w[1])).map((w) => w[1]);
+    const touchedBy = (k) => wrote(G, k).filter((w) => w[2] !== 0).map((w) => w[1]).join();
     const fn = (re) => Object.keys(DJMT1).filter((f) => re.test(f) && typeof DJMT1[f] === "function");
     const knob = fn(/^auto_loop_a(_base)?$/i), jump = fn(/^auto_loop_a.*shift$/i), push = fn(/^auto_loop_a_push.*shift$/i);
     check("the loop encoder's functions are found (" + [knob, jump, push].join(" | ") + ")", knob.length && push.length);
@@ -355,6 +356,10 @@ if (DJMT1.wax) {
     DJMT1.hotcuePress(0, 2, 127);
     DJMT1.hotcuePress(0, 2, 0);
     check("... hot cue 3 says this beat is three", wrote(G, "wax_count_set").map((w) => w[2]).join() === "3");
+    writes.length = 0;
+    DJMT1.cueA(0, 0, 127, 0x90);
+    DJMT1.cueA(0, 0, 0, 0x90);
+    check("... CUE says this beat is the one", writes.filter((w) => w[0] === G).map((w) => w[1] + " " + w[2]).join() === "wax_count_set 1,cue_default 0");
     DJMT1.hotcueClear(0, 0, 127);
     DJMT1.hotcueClear(0, 1, 127);
     DJMT1.hotcueClear(0, 2, 127);
@@ -365,8 +370,12 @@ if (DJMT1.wax) {
     for (const n of [1, 2, 3, 4, 1]) {
         engine.setValue(G, "wax_count", n);
         check("... the lights count " + n, A.hotcues.every((note, p) => leds[note] === (p + 1 === n ? 0x7F : 0)));
+        check("... and CUE's is on at the one", leds[A.cueLed] === (n === 1 ? 0x7F : 0));
     }
     check("... and nothing reaches the track (" + toTrack().join() + ")", toTrack().length === 0);
+    engine.setValue(G, "wax_count", 2);
+    engine.setValue(G, "cue_indicator", 1);
+    check("... CUE's light does not follow what Mixxx blinks for the track", leds[A.cueLed] === 0);
 
     for (const [off, loop, count] of [["the loop", 0, 1], ["the count", 1, 0], ["both", 0, 0]]) {
         can(loop, count);
@@ -382,6 +391,12 @@ if (DJMT1.wax) {
             DJMT1.hotcuePress(0, 1, 127);
             DJMT1.hotcueClear(0, 1, 127);
             check(off + " off: the hot cues do nothing on thru", writes.length === 0);
+            DJMT1.cueA(0, 0, 127, 0x90);
+            check("... nor does CUE", touchedBy("cue_default") === "" && wrote(G, "wax_count_set").length === 0);
+            check("... and its light is Mixxx's", leds[A.cueLed] === 0x7F);
+            engine.setValue(G, "cue_indicator", 0);
+            check("... as it blinks", leds[A.cueLed] === 0);
+            engine.setValue(G, "cue_indicator", 1);
         }
     }
     // Whichever way the count ends, the lights are the hot cues' again at once.
@@ -420,7 +435,14 @@ if (DJMT1.wax) {
     check("a loop plays: they show which of its beats is heard", lit() === "0010");
     engine.setValue(G, "wax_count", 3);
     engine.setValue(G, "wax_count", 4);
-    check("... and not which one the record is at", lit() === "0010");
+    check("... and not which one the record is at", lit() === "0010" && leds[A.cueLed] === 0);
+    engine.setValue(G, "wax_slice", 1);
+    check("... CUE's light is at the loop's one", leds[A.cueLed] === 0x7F);
+    writes.length = 0;
+    DJMT1.cueA(0, 0, 127, 0x90);
+    DJMT1.cueA(0, 0, 0, 0x90);
+    check("... and CUE says so of what is heard", all() === "wax_count_set 1,cue_default 0");
+    engine.setValue(G, "wax_slice", 3);
     writes.length = 0;
     cue(3, 127);
     check("hot cue 3 plays the loop's third beat, and does not count", all() === "wax_slice_3 1");
@@ -497,6 +519,14 @@ if (DJMT1.wax) {
     cue(2, 127);
     cue(2, 0);
     check("off thru they are the track's hot cues", all() === "hotcue_2_activate 1,hotcue_2_activate 0");
+    writes.length = 0;
+    DJMT1.cueA(0, 0, 127, 0x90);
+    DJMT1.cueA(0, 0, 0, 0x90);
+    check("... and CUE is the track's", all() === "cue_default 1,cue_default 0");
+    engine.setValue(G, "cue_indicator", 0);
+    engine.setValue(G, "cue_indicator", 1);
+    check("... with its light", leds[A.cueLed] === 0x7F);
+    engine.setValue(G, "cue_indicator", 0);
     engine.setValue(G, "track_loaded", 0);
 }
 

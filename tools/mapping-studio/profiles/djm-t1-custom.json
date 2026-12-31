@@ -384,7 +384,7 @@
     "base": {
      "group": "[Channel1]",
      "key": "cue_default",
-     "output_key": "cue_indicator",
+     "output_key": "DJMT1.paintCue",
      "script": "DJMT1.cueA",
      "external": true
     },
@@ -514,7 +514,7 @@
     "base": {
      "group": "[Channel2]",
      "key": "cue_default",
-     "output_key": "cue_indicator",
+     "output_key": "DJMT1.paintCue",
      "script": "DJMT1.cueB",
      "external": true
     },
@@ -4553,6 +4553,7 @@
      40
     ],
     "sampler_mode_led": 44,
+    "cue_led": 11,
     "bank_control": "[TerminalWide],hotcue_bank_1",
     "mixer": {
      "trim": 13,
@@ -4585,6 +4586,7 @@
      42
     ],
     "sampler_mode_led": 46,
+    "cue_led": 12,
     "bank_control": "[TerminalWide],hotcue_bank_2",
     "mixer": {
      "trim": 14,
@@ -4681,7 +4683,12 @@
    "id": "cueA",
    "group": "[Channel1]",
    "key": "cue_default",
-   "momentary": true
+   "momentary": true,
+   "wax": [
+    "count",
+    "wax_count_set",
+    1
+   ]
   },
   {
    "id": "tapA",
@@ -4697,7 +4704,12 @@
    "id": "cueB",
    "group": "[Channel2]",
    "key": "cue_default",
-   "momentary": true
+   "momentary": true,
+   "wax": [
+    "count",
+    "wax_count_set",
+    1
+   ]
   },
   {
    "id": "tapB",

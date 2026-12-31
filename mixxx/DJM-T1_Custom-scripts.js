@@ -36,12 +36,10 @@ DJMT1.shutdown = function () {
 DJMT1.OUTPUT_CONTROLS = [
     ["[Channel1]", "pfl"],
     ["[Channel2]", "pfl"],
-    ["[Channel1]", "cue_indicator"],
     ["[Channel1]", "rate_temp_down"],
     ["[Channel1]", "rate_temp_up"],
     ["[Channel1]", "play_indicator"],
     ["[Channel1]", "sync_enabled"],
-    ["[Channel2]", "cue_indicator"],
     ["[Channel2]", "rate_temp_down"],
     ["[Channel2]", "rate_temp_up"],
     ["[Channel2]", "play_indicator"],
@@ -51,12 +49,10 @@ DJMT1.OUTPUT_CONTROLS = [
 DJMT1.LED_NOTES = [
     [0x90, 0x6F, 0x00],
     [0x90, 0x70, 0x00],
-    [0x90, 0x0B, 0x00],
     [0x90, 0x47, 0x00],
     [0x90, 0x49, 0x00],
     [0x90, 0x03, 0x00],
     [0x90, 0x05, 0x00],
-    [0x90, 0x0C, 0x00],
     [0x90, 0x48, 0x00],
     [0x90, 0x4A, 0x00],
     [0x90, 0x04, 0x00],
@@ -150,6 +146,7 @@ DJMT1.BANKS = [
         samplerPads: [28, 32, 36, 40],
         samplerModeLed: 44,
         bankControl: ["[TerminalWide]", "hotcue_bank_1"],
+        cueLed: 11,
         // The channel's TRIM and fader.
         mixer: [13, 21],
     },
@@ -163,6 +160,7 @@ DJMT1.BANKS = [
         samplerPads: [30, 34, 38, 42],
         samplerModeLed: 46,
         bankControl: ["[TerminalWide]", "hotcue_bank_2"],
+        cueLed: 12,
         // The channel's TRIM and fader.
         mixer: [14, 22],
     },
@@ -266,6 +264,9 @@ DJMT1.shutdownBanks = function () {
         if (d.samplerModeLed !== null) {
             midi.sendShortMsg(0x90 | d.channel, d.samplerModeLed, 0);
         }
+        if (d.cueLed !== null) {
+            midi.sendShortMsg(0x90 | d.channel, d.cueLed, 0);
+        }
     }
 };
 
@@ -293,6 +294,9 @@ DJMT1.connectBank = function (i) {
     ["wax_count", "wax_slice"].forEach(function (k) {
         engine.makeConnection(d.group, k, function () { DJMT1.paintCount(i); });
     });
+    if (d.cueLed !== null) {
+        engine.makeConnection(d.group, "cue_indicator", function () { DJMT1.paintCue(i); });
+    }
     engine.makeConnection(d.group, "wax_throwing",
         function (n) { DJMT1.followThrow(i, n); });
     d.samplers.forEach(function (s) {
@@ -303,16 +307,35 @@ DJMT1.connectBank = function (i) {
     DJMT1.followBankControl(i);
 };
 
-// On thru the hot cue lights count the record's beats, 1 to 4, and while a
-// loop of it plays, those of the loop as they are heard. Returns whether they
-// do either.
+// On thru, which beat of the bar is heard, 1 to 4: the record's, and while a
+// loop of it plays, the loop's. -1 if nobody counts.
+DJMT1.beatHeard = function (group) {
+    if (DJMT1.wax(group, "slice")) {
+        return engine.getValue(group, "wax_slice");
+    }
+    return DJMT1.wax(group, "count") ? engine.getValue(group, "wax_count") : -1;
+};
+
+// CUE's light is on at the one, which is what CUE sets on thru. Otherwise it is
+// the light that Mixxx has for the track's cue.
+DJMT1.paintCue = function (i) {
+    var d = DJMT1.BANKS[i];
+    if (d.cueLed === null) {
+        return;
+    }
+    var on = DJMT1.wax(d.group, "count") ? DJMT1.beatHeard(d.group) === 1
+        : engine.getValue(d.group, "cue_indicator") > 0;
+    midi.sendShortMsg(0x90 | d.channel, d.cueLed, on ? 0x7F : 0x00);
+};
+
+// The hot cue lights show the beat that is heard. Returns whether they do.
 DJMT1.paintCount = function (i) {
     var d = DJMT1.BANKS[i];
-    var slices = DJMT1.wax(d.group, "slice");
-    if (!slices && !DJMT1.wax(d.group, "count")) {
+    var count = DJMT1.beatHeard(d.group);
+    DJMT1.paintCue(i);
+    if (count < 0) {
         return false;
     }
-    var count = engine.getValue(d.group, slices ? "wax_slice" : "wax_count");
     for (var p = 0; p < d.hotcues.length; p++) {
         midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], count === p + 1 ? 0x7F : 0x00);
     }
@@ -1104,6 +1127,9 @@ DJMT1.absoluteB = function (ch, ctrl, value) {
 DJMT1.cueA = function (ch, ctrl, value, status) {
     var down = value > 0 && (status & 0xF0) !== 0x80;
     if (down && DJMT1.onThru("[Channel1]")) {
+        if (DJMT1.wax("[Channel1]", "count")) {
+            engine.setValue("[Channel1]", "wax_count_set", 1);
+        }
         return;
     }
     engine.setValue("[Channel1]", "cue_default", down ? 1 : 0);
@@ -1122,6 +1148,9 @@ DJMT1.tapA = function (ch, ctrl, value, status) {
 DJMT1.cueB = function (ch, ctrl, value, status) {
     var down = value > 0 && (status & 0xF0) !== 0x80;
     if (down && DJMT1.onThru("[Channel2]")) {
+        if (DJMT1.wax("[Channel2]", "count")) {
+            engine.setValue("[Channel2]", "wax_count_set", 1);
+        }
         return;
     }
     engine.setValue("[Channel2]", "cue_default", down ? 1 : 0);

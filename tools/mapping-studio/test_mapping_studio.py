@@ -505,6 +505,19 @@ class TestBankControl(unittest.TestCase):
         toggle = toggle[:toggle.index("};")]
         self.assertIn(".publishBank(i);", toggle)
 
+    def test_the_cue_light_has_one_master(self):
+        # On thru it is at the record's one, off thru it is Mixxx's: the script says which.
+        xml, js, _fn = export_mixxx.export(self.profile())
+        self.assertNotIn("cue_indicator", xml)
+        self.assertIn("cueLed: 11,", js)
+        self.assertIn("cueLed: 12,", js)
+
+    def test_no_cue_light_is_null(self):
+        p = self.profile()
+        for d in p.data["banks"]["decks"]:
+            d.pop("cue_led", None)
+        self.assertEqual(self.script(p).count("cueLed: null,"), 2)
+
     def test_no_bank_control_is_null(self):
         p = self.profile()
         for d in p.data["banks"]["decks"]:
