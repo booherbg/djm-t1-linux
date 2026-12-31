@@ -245,7 +245,8 @@ def generate(profile, prefix):
             f"        {prefix}.samplerHeld[i] = [];",
             f"        {prefix}.sliceHeld[i] = [];",
         ]),
-        *([f"        {prefix}.padHeld[i] = [];"] if take else []),
+        *([f"        {prefix}.padHeld[i] = [];",
+           f"        {prefix}.isSampler[i] = false;"] if take else []),
         f"        {prefix}.connectBank(i);",
         f"        {prefix}.paintBank(i);",
         "    }",
@@ -529,31 +530,38 @@ def generate(profile, prefix):
         for pad in range(len(d.get("hotcues") or [])):
             out += [
                 f"{prefix}.hotcue{deck}{pad + 1} = function (ch, ctrl, value, status) {{",
+                *_layer(take, prefix, i, "false"),
                 "    // A note-off is a release, whatever its velocity.",
                 f"    {prefix}.hotcuePress({i}, {pad}, (status & 0xF0) === 0x80 ? 0 : value);",
                 "};",
                 f"{prefix}.hotcue{deck}{pad + 1}Clear = function (ch, ctrl, value) {{",
+                *_layer(take, prefix, i, "false"),
                 f"    {prefix}.hotcueClear({i}, {pad}, value);",
                 "};",
             ]
         for pad in range(len(d.get("sampler_buttons") or [])):
             out += [
                 f"{prefix}.sampler{deck}{pad + 1} = function (ch, ctrl, value, status) {{",
+                *_layer(take, prefix, i, "true"),
                 "    // A note-off is a release, whatever its velocity.",
                 f"    {prefix}.samplerPress({i}, {pad}, (status & 0xF0) === 0x80 ? 0 : value);",
                 "};",
                 f"{prefix}.sampler{deck}{pad + 1}Eject = function (ch, ctrl, value) {{",
+                *_layer(take, prefix, i, "true"),
                 f"    {prefix}.samplerEject({i}, {pad}, value);",
                 "};",
             ]
         out += [
             f"{prefix}.bank{deck} = function (ch, ctrl, value) {{",
+            *_layer(take, prefix, i, "false"),
             f"    {prefix}.toggleBank({i}, value);",
             "};",
             f"{prefix}.samplerHold{deck} = function (ch, ctrl, value) {{",
+            *_layer(take, prefix, i, "true"),
             f"    {prefix}.toggleSamplerHold({i}, value);",
             "};",
             f"{prefix}.samplerRepeat{deck} = function (ch, ctrl, value) {{",
+            *_layer(take, prefix, i, "true"),
             f"    {prefix}.toggleSamplerRepeat({i}, value);",
             "};",
             f"{prefix}.samplerGain{deck} = function (ch, ctrl, value) {{",
@@ -562,6 +570,11 @@ def generate(profile, prefix):
             f"{prefix}.samplerGainReset{deck} = function (ch, ctrl, value) {{",
             f"    {prefix}.samplerGainReset({i}, value);",
             "};",
+            *([] if not take else [
+                f"{prefix}.select{deck} = function (ch, ctrl, value) {{",
+                f"    {prefix}.selectPress({i}, value);",
+                "};",
+            ]),
             *([] if not (wax and d.get("mixer")) else [
                 f"{prefix}.mixer{deck} = function (ch, ctrl, value) {{",
                 f"    {prefix}.mixerMoved({i}, ctrl, value);",
@@ -570,6 +583,11 @@ def generate(profile, prefix):
             "",
         ]
     return out
+
+
+def _layer(take, prefix, i, is_sampler):
+    """The line for a button's message that says which of SELECT's two layers the mixer is at."""
+    return [f"    {prefix}.isSampler[{i}] = {is_sampler};"] if take else []
 
 
 def _let_go(profile, prefix, indent, pad="pad"):
@@ -642,7 +660,8 @@ _WAX_SAMPLERS_JS = """
     }
     if (value === 0) {
         @P@.samplerRelease(i, pad);
-@TAKE@    } else if (@P@.takes() && !(@P@.samplerHold[i] && engine.getValue(s, "track_loaded") > 0)) {
+@TAKE@    } else if (@P@.takes() && (!@P@.samplerHold[i] || @P@.isPart(i)
+@TAKE@            || !(engine.getValue(s, "track_loaded") > 0))) {
 @TAKE@        // With ACTIVE lit a full one sounds for as long as it is held, as below.
 @TAKE@        @P@.padPress(i, pad);
     } else if (@P@.isComing(i, s)) {
@@ -868,6 +887,34 @@ _TAKE_JS = """\
     }
 };
 
+// Held, a button leads to the parts of its loop: the deck's four stand for its drums, its bass, its
+// vocals and the rest from then on, and for as long as [ChannelN],wax_parts_of is not 0. That is
+// Mixxx's doing as well. ACTIVE leads back, and so does SELECT, when it leads away from there. The
+// mixer does not say which layer SELECT leads to, but every other message of these buttons does.
+@P@.isSampler = [];     // per deck: whether it is the samplers'
+
+// Whether the deck's four stand for the parts of a loop.
+@P@.isPart = function (i) {
+    return @P@.takes() && @P@.secondMode === "sampler"
+        && engine.getValue(@P@.BANKS[i].group, "wax_parts_of") > 0;
+};
+
+@P@.leaveParts = function (i, value) {
+    if (value !== 0) {
+        engine.setValue(@P@.BANKS[i].group, "wax_parts_of", 0);
+    }
+};
+
+@P@.selectPress = function (i, value) {
+    if (value === 0) {
+        return;
+    }
+    if (@P@.isSampler[i] && @P@.isPart(i)) {
+        @P@.leaveParts(i, value);
+    }
+    @P@.isSampler[i] = !@P@.isSampler[i];
+};
+
 @P@.followLamp = function (i, pad, on) {
     if (@P@.takes() && @P@.secondMode === "sampler") {
         var d = @P@.BANKS[i];
@@ -1076,6 +1123,8 @@ _SECOND_MODE_JS = """
         @P@.toggleBank(i, value);
     } else if (@P@.secondMode === "looproll") {
         @P@.toggleRollSet(i, value);
+@TAKE@    } else if (@P@.isPart(i)) {
+@TAKE@        @P@.leaveParts(i, value);
     } else {
         @P@.samplerToggleHold(i, value);
     }

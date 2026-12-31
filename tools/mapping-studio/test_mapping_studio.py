@@ -576,7 +576,7 @@ class TestPadsThatTake(unittest.TestCase):
     HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "tools", "compare_harness.js")
     # What such a script says, and no other one does.
-    WORDS = ("wax_pad", "wax_mixer", '"take"', "takes()", "hasTake")
+    WORDS = ("wax_pad", "wax_mixer", '"take"', "takes()", "hasTake", "wax_parts_of", "selectPress")
 
     def scripts(self):
         """Without them and with them, and the mapping."""
@@ -623,6 +623,16 @@ class TestPadsThatTake(unittest.TestCase):
                          ["DJMT1.bankA", "DJMT1.samplerHoldA", "DJMT1.samplerRepeatA",
                           "DJMT1.bankB", "DJMT1.samplerHoldB", "DJMT1.samplerRepeatB"])
 
+    def test_select_is_told_to_the_script(self):
+        root = ET.fromstring(self.scripts()[2])
+        bound = {(c.findtext("status"), c.findtext("midino")): c.findtext("key")
+                 for c in root.findall(".//controls/control")}
+        for note, deck in (("0x19", "A"), ("0x1A", "B")):
+            for status in ("0x90", "0x80"):
+                self.assertEqual(bound.get((status, note)), "DJMT1.select" + deck)
+        # With SHIFT it is the crossfader's.
+        self.assertFalse({("0x90", "0x59"), ("0x90", "0x5A")} & set(bound))
+
     def test_the_doc_says_what_a_press_does(self):
         doc = os.path.join(os.path.dirname(self.HARNESS), "mapping_doc.py")
         r = subprocess.run([sys.executable, doc, self.PROFILE],
@@ -634,6 +644,9 @@ class TestPadsThatTake(unittest.TestCase):
         self.assertIn("\n  | is ready | starts on the next 1 | empties it |\n", r.stdout)
         self.assertIn("| SHIFT + ACTIVE A | `NOTE 107` | `downbeatA` (script) |", r.stdout)
         self.assertNotIn("- SHIFT + ACTIVE A (`NOTE 107`)", r.stdout)
+        self.assertIn("\n  | held for longer | the part is off (or on) until it is let go of |\n", r.stdout)
+        self.assertIn("| Mode Select A | `NOTE 25` | `selectA` (script) |", r.stdout)
+        self.assertNotIn("SELECT and its CROSS FADER CONTROL shift function are not mapped", r.stdout)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_switched_off_they_make_the_same_calls(self):

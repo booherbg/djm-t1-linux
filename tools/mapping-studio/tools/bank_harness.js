@@ -33,7 +33,7 @@ const connections = [];
 const leds = {};
 
 const key = (g, k) => g + "," + k;
-const TAKE = /^(take|wax_pad(_\w+)?|wax_can_take|wax_mixer_\w+|beats_downbeat_here|beat_count)$/;
+const TAKE = /^(take|wax_pad(_\w+)?|wax_parts_of|wax_can_take|wax_mixer_\w+|beats_downbeat_here|beat_count)$/;
 const missing = (g, k) => (!skinLoaded && g === SKIN) || (noTake && TAKE.test(k));
 // To read such a control or to connect to it is a line in Mixxx's log, each time. To write it is
 // not, but nobody hears it.
@@ -834,6 +834,9 @@ if (DJMT1.wax && noTake) {
             }
         }
         for (const cc of [13, 21, 77, 85]) { DJMT1.mixerA(0, cc, 90, 0xB0); }
+        DJMT1.samplerHoldA(0, A.samplerModeLed, 127);
+        DJMT1.selectA(0, 25, 127);
+        DJMT1.selectA(0, 25, 0);
     }
     DJMT1.shutdownBanks();
     check("a Mixxx whose pads do not take is asked for that once, as the mapping starts (" + complaints.join(" ") + ")",
@@ -994,6 +997,71 @@ if (DJMT1.wax && !noTake) {
     active();
     set(b2.s, { pregain: 1 });
     check("ACTIVE off: a press is Mixxx's again", did(() => tap(b2)) === b2.s + "wax_pad1," + b2.s + "wax_pad0");
+
+    // Held, a button leads to the parts of its loop: from then on the four stand for those. That is
+    // Mixxx's doing too; what is left for the mapping is to lead back.
+    const parts = (g) => values[key(g, "wax_parts_of")];
+    const select = (deck) => { DJMT1["select" + deck](0, deck === "A" ? 25 : 26, 127); DJMT1["select" + deck](0, deck === "A" ? 25 : 26, 0); };
+    const back = G + "wax_parts_of0";
+    eight.forEach((b) => set(b.s, aLoop));
+    check("SELECT has something to do", typeof DJMT1.selectA === "function" && typeof DJMT1.selectB === "function");
+    tap(b1);
+    check("nothing is open: SELECT says nothing, there and back", did(() => { select("A"); select("A"); }) === "");
+    set(G, { wax_parts_of: 1 });
+    set(GB, { wax_parts_of: 6 });
+    check("the parts of a loop are open: the buttons say that they are pressed, and let go of", did(() => tap(b3)) === b3.s + "wax_pad1," + b3.s + "wax_pad0");
+    check("... SELECT leads back", did(() => select("A")) === back && parts(G) === 0);
+    check("... and the other deck's stay open", parts(GB) === 6);
+    set(G, { wax_parts_of: 2 });
+    check("... opened on the screen while the mixer's are hot cues, they stay open as SELECT leads to them", did(() => select("A")) === "" && parts(G) === 2);
+    check("... and once more leads back", did(() => select("A")) === back);
+    set(G, { wax_parts_of: 2 });
+    b1.pad(0);
+    check("... which of the two the mixer is at, each of its messages says: the samplers", did(() => select("A")) === back);
+    set(G, { wax_parts_of: 2 });
+    tap(b1);
+    b1.cue(0);
+    check("... the hot cues", did(() => select("A")) === "");
+    b1.cueShift(0);
+    check("... also with SHIFT", did(() => select("A")) === "");
+    b1.padShift(0);
+    check("... the samplers with SHIFT", did(() => select("A")) === back);
+    DJMT1.bankA(0, A.bankLed, 0);
+    set(G, { wax_parts_of: 2 });
+    check("... and by ACTIVE, the hot cues", did(() => select("A")) === "");
+    DJMT1.samplerHoldA(0, A.samplerModeLed, 0);
+    check("... and the samplers", did(() => select("A")) === back);
+    tap(b1);
+
+    set(G, { wax_parts_of: 3 });
+    const holdLight = () => leds[A.samplerModeLed];
+    check("ACTIVE leads back as well, and is not switched by that", did(() => { active(); DJMT1.samplerHoldA(0, A.samplerModeLed, 0); }) === back
+        && DJMT1.samplerHold[0] === false && holdLight() === 0);
+    active();
+    check("... after that it is ACTIVE again", DJMT1.samplerHold[0] === true && holdLight() === 0x7F);
+    set(G, { wax_parts_of: 3 });
+    check("... lit, the buttons are the parts' all the same", did(() => tap(b2)) === b2.s + "wax_pad1," + b2.s + "wax_pad0"
+        && did(() => { b2.padShift(127); b2.padShift(0); }) === b2.s + "wax_pad_clear1," + b2.s + "wax_pad_clear0");
+    check("... and lit it stays as it leads back", did(active) === back && DJMT1.samplerHold[0] === true && holdLight() === 0x7F);
+    check("... back there a loop sounds while its button is held", did(() => b2.pad(127)) === b2.s + "cue_gotoandplay1");
+    set(G, { wax_parts_of: 3 });
+    check("... one that was held down for that is let go of like any other", did(() => b2.pad(0)) === b2.s + "play0," + b2.s + "cue_gotoandstop1");
+    check("... the other deck's ACTIVE is its own", did(() => DJMT1.samplerHoldB(0, B.samplerModeLed, 127)) === GB + "wax_parts_of0" && parts(G) === 3);
+    set(G, { wax_parts_of: 0 });
+    active();
+    for (const [what, off, on] of [
+        ["for cue loops", () => set(SKIN, { pad_mode: 1 }), () => set(SKIN, { pad_mode: 0 })],
+        ["for loop rolls", () => set(SKIN, { pad_mode: 2 }), () => set(SKIN, { pad_mode: 0 })],
+        ["for samples only", () => set("[Wax]", { take: 0 }), () => set("[Wax]", { take: 1 })],
+    ]) {
+        tap(b1);
+        off();
+        set(G, { wax_parts_of: 1 });
+        check("the buttons are " + what + ": neither SELECT nor ACTIVE is about parts", !/wax_parts_of/.test(did(() => { select("A"); select("A"); active(); active(); })));
+        on();
+        set(G, { wax_parts_of: 0 });
+    }
+    check("... and ACTIVE is off again", DJMT1.samplerHold[0] === false);
 
     // The lights.
     const lamps = (g, on) => g.forEach((b) => set(b.s, { wax_pad_lamp: on }));
