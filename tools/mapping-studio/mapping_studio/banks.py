@@ -1306,13 +1306,16 @@ def generate_actions(profile, prefix):
     button that is only here because of the thru guard. `on_thru` names a control
     that a press flips instead while the deck is on thru or has no track, `wax` what
     a press does for the record there: [what Mixxx has to be able to, control, value].
+
+    With `pulse` a press on a deck with a track writes 1 and 0, for a SHIFT function:
+    SHIFT may be let go of first, and then the release is another button's.
     """
     actions = profile.data.get("actions") or []
     if not actions:
         return []
     out = ["// Buttons whose value means something other than 'pressed'.", ""]
     for a in actions:
-        if a.get("momentary"):
+        if a.get("momentary") or a.get("pulse"):
             g, k = a["group"], a["key"]
             out += [f"{prefix}.{a['id']} = function (ch, ctrl, value, status) {{",
                     "    var down = value > 0 && (status & 0xF0) !== 0x80;"]
@@ -1331,7 +1334,14 @@ def generate_actions(profile, prefix):
                             f'            engine.setValue("{g}", "{record[1]}", {record[2]});',
                             "        }"]),
                         "        return;", "    }"]
-            out += [f'    engine.setValue("{g}", "{k}", down ? 1 : 0);', "};", ""]
+            if a.get("pulse"):
+                out += [f'    if (down && engine.getValue("{g}", "track_loaded") > 0) {{',
+                        f'        engine.setValue("{g}", "{k}", 1);',
+                        f'        engine.setValue("{g}", "{k}", 0);',
+                        "    }"]
+            else:
+                out.append(f'    engine.setValue("{g}", "{k}", down ? 1 : 0);')
+            out += ["};", ""]
             continue
         out += [
             f"{prefix}.{a['id']} = function (ch, ctrl, value) {{",

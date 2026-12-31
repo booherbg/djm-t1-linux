@@ -3795,6 +3795,12 @@
      "script": "DJMT1.bankA",
      "external": true
     },
+    "shift": {
+     "group": "[Master]",
+     "key": "DJMT1.downbeatA",
+     "script": "DJMT1.downbeatA",
+     "external": true
+    },
     "sampler": {
      "group": "[Master]",
      "key": "DJMT1.samplerHoldA",
@@ -3902,6 +3908,12 @@
      "group": "[Master]",
      "key": "DJMT1.bankB",
      "script": "DJMT1.bankB",
+     "external": true
+    },
+    "shift": {
+     "group": "[Master]",
+     "key": "DJMT1.downbeatB",
+     "script": "DJMT1.downbeatB",
      "external": true
     },
     "sampler": {
@@ -4643,7 +4655,8 @@
   "While a deck is on thru its CUE, hot cue, loop, roll and beatjump controls do nothing: the record is playing, and the track still loaded is not to be touched. SHIFT + CH CUE (TAP), which would rewrite that track's beatgrid, starts the record's tempo again instead, as it does on a deck with no track (the bpm box says wax).",
   "With the live-loop Mixxx those controls work on the record instead, each with its switch on the options page: AUTO LOOP turns the loop's length (1 to 16 beats), a push loops the record from the nearest beat, SHIFT + push loops the beats that just played; while it loops, a push goes back to the record at the end of the bar and SHIFT + push on the next beat. The four hot cue lights count the beats 1-2-3-4, and pressing one says that this beat is that number. While a loop plays, the four are the beats of its bar instead (of a loop of 2 or 1, its quarters), and the lights show which one is heard: what a press does is chosen with 'hot cue pads' on the options page. Repeat: held, that beat plays again and again. Jump: the loop goes on from there, up to the end of the bar. Chop: like repeat, in halves, quarters and eighths after a beat each. Let go of, the loop is where it would have been. SHIFT + hot cue 1 moves the beats over by half a beat, 2 halves the tempo, 3 doubles it; SHIFT + AUTO LOOP nudges the beats by 2 ms (not while the SELECT buttons are the samplers').",
   "With 'pads take' on (options > records; it is on to begin with, and needs 'record tools' and 'throw' there), the SELECT buttons as the samplers collect loops of the record on thru and play them. The four on the left are for deck 1, the four on the right for deck 2, and AUTO LOOP says how many beats a button takes. Mixxx does all of it, and the same for a touch on the screen: the mapping only tells it that a button is pressed and that it is let go of ([SamplerN],wax_pad), or that it is pressed with SHIFT (wax_pad_clear).\n\n| The sampler | a press | SHIFT + press |\n|---|---|---|\n| is empty, and the deck is on thru | takes 4, 8 or 16 beats from the nearest 1, unheard | nothing |\n| is taking | that is enough: it ends with the nearest of 1, 2 or 4 bars | drops it |\n| is ready | starts on the next 1 | empties it |\n| is about to start | does not start | empties it |\n| plays | stops at the end of the bar | stops at once and empties it |\n| is about to stop | stops at once | stops at once and empties it |\n\nWith 1 or 2 on AUTO LOOP a button takes that many beats, from the nearest beat. If nobody has said where the 1 is since the needle came down, the press says it. A press that is up to a quarter of a beat late starts or stops the loop at once, and in step. While the deck itself loops the record, a tap on an empty button hands that loop over and the record is quiet; held for 0.4 s, it takes a silent copy and the deck loops on. If the deck is not on thru, an empty button loads the track that is selected in the library. A sample that is no loop starts and stops at once.\n\nThe light is Mixxx's as well ([SamplerN],wax_pad_lamp): it blinks fast while the sampler takes, or is about to start or stop; it is on when the sampler is ready, and goes off for a moment on every beat while it plays; three blinks say that nothing could be taken, because there is no beat yet, for example.\n\nWith ACTIVE lit a button that has something in it plays it for as long as it is held, at once, a loop from its 1 on the nearest beat; an empty one takes, as it does without. SHIFT + ACTIVE (repeat, for samples that are no loops) and SHIFT + AUTO LOOP (how loud the four are) stay what they are.",
-  "With 'pads take' off, or in a live-loop Mixxx that does not have it, an empty button of the samplers takes only the loop that the deck is playing just then: it blinks until the loop is there, the sampler goes on with it from the next beat, and the deck is quiet until the needle is lifted or AUTO LOOP is pushed, which brings the record back. The loop stays in the slot. The button stops it and plays it again, in time with whatever is playing then, and a new record on the deck does not stop it. If its beats come between those of what else plays, SHIFT + button moves it over by half a beat, and once more moves it back. Turned down to nothing it counts as stopped: the button starts it again, SHIFT + button empties the slot. The four buttons on the left take the loop of deck 1 only, those on the right that of deck 2."
+  "With 'pads take' off, or in a live-loop Mixxx that does not have it, an empty button of the samplers takes only the loop that the deck is playing just then: it blinks until the loop is there, the sampler goes on with it from the next beat, and the deck is quiet until the needle is lifted or AUTO LOOP is pushed, which brings the record back. The loop stays in the slot. The button stops it and plays it again, in time with whatever is playing then, and a new record on the deck does not stop it. If its beats come between those of what else plays, SHIFT + button moves it over by half a beat, and once more moves it back. Turned down to nothing it counts as stopped: the button starts it again, SHIFT + button empties the slot. The four buttons on the left take the loop of deck 1 only, those on the right that of deck 2.",
+  "SHIFT + ACTIVE in hot cue mode says: this is the 1. The numbered bar lines of the track on the deck move to the nearest beat; pressed between two lines, more than a third of a beat from both, the lines move by half a beat too. That is saved with the track. It is [ChannelN],beats_downbeat_here; in a Mixxx without that nothing happens. On thru it does what CUE does there: this beat of the record is the 1, and the track that is still loaded is left alone."
  ],
  "actions": [
   {
@@ -4722,6 +4735,28 @@
    "on_thru": [
     "[TerminalWide]",
     "wax_tap_2"
+   ]
+  },
+  {
+   "id": "downbeatA",
+   "group": "[Channel1]",
+   "key": "beats_downbeat_here",
+   "pulse": true,
+   "wax": [
+    "count",
+    "wax_count_set",
+    1
+   ]
+  },
+  {
+   "id": "downbeatB",
+   "group": "[Channel2]",
+   "key": "beats_downbeat_here",
+   "pulse": true,
+   "wax": [
+    "count",
+    "wax_count_set",
+    1
    ]
   }
  ],

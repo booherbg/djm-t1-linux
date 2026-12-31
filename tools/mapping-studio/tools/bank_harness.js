@@ -33,7 +33,7 @@ const connections = [];
 const leds = {};
 
 const key = (g, k) => g + "," + k;
-const TAKE = /^(take|wax_pad(_\w+)?|wax_can_take|wax_mixer_\w+)$/;
+const TAKE = /^(take|wax_pad(_\w+)?|wax_can_take|wax_mixer_\w+|beats_downbeat_here|beat_count)$/;
 const missing = (g, k) => (!skinLoaded && g === SKIN) || (noTake && TAKE.test(k));
 // To read such a control or to connect to it is a line in Mixxx's log, each time. To write it is
 // not, but nobody hears it.
@@ -881,6 +881,8 @@ if (DJMT1.wax && !noTake) {
     const aSample = { track_loaded: 1, play: 0, wax_loop: 0, pregain: 1 };
     const quiet = { wax_throwing: 0, wax_can_throw: 0, wax_loop_state: 0 };
     const thru = (on) => [G, GB].forEach((g) => set(g, { track_loaded: 1, passthrough: on, wax_can_loop: on, wax_can_count: on }));
+    // SHIFT + ACTIVE in hot cue mode: this is the 1.
+    const thisIsTheOne = (deck, v, status) => DJMT1["downbeat" + deck](0, deck === "A" ? 107 : 109, v, status || 0x90);
 
     engine.setValue(SKIN, "pad_mode", 0);
     eight.forEach((b) => set(b.s, nothingIn));
@@ -1082,6 +1084,27 @@ if (DJMT1.wax && !noTake) {
     check("... and its push as loud as they were", did(() => DJMT1.auto_loop_a_push_sampler_shift(0, 0, 127, 0x90, G)) === A.samplers.map((s) => s + "pregain1").join());
     check("... SHIFT + ACTIVE is repeat", did(() => DJMT1.samplerRepeatA(0, 0, 127)) === A.samplers.map((s) => s + "repeat1").join());
     DJMT1.samplerRepeatA(0, 0, 127);
+
+    // SHIFT + ACTIVE in hot cue mode, which did nothing: this is the 1.
+    check("SHIFT + ACTIVE in hot cue mode has something to do", typeof DJMT1.downbeatA === "function" && typeof DJMT1.downbeatB === "function");
+    if (DJMT1.downbeatA) {
+        for (const [deck, g] of [["A", G], ["B", GB]]) {
+            const press = () => { thisIsTheOne(deck, 127); thisIsTheOne(deck, 0); thisIsTheOne(deck, 0x40, 0x80); };
+            thru(0);
+            check("deck " + deck + ": the beat that is nearest in the track is the first of a bar, said once",
+                did(press) === g + "beats_downbeat_here1," + g + "beats_downbeat_here0");
+            set("[Wax]", { take: 0 });
+            check("... whether pads take or not", did(press) === g + "beats_downbeat_here1," + g + "beats_downbeat_here0");
+            set("[Wax]", { take: 1 });
+            thru(1);
+            check("... on thru it is the record's, as with CUE, and the track that is loaded is left alone", did(press) === g + "wax_count_set1");
+            set(g, { wax_can_count: 0 });
+            check("... or nothing, if nobody counts", did(press) === "");
+            thru(0);
+            set(g, { track_loaded: 0 });
+            check("... nor without a track", did(press) === "");
+        }
+    }
 
     // The next start of Mixxx: it is on already.
     DJMT1.shutdownBanks();

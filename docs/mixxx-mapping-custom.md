@@ -40,6 +40,7 @@
 | Control | MIDI | Mixxx |
 |---|---|---|
 | ACTIVE A | `NOTE 43` | `bankA` (script) |
+| SHIFT + ACTIVE A | `NOTE 107` | `downbeatA` (script) |
 | SAMPLER mode ACTIVE A | `NOTE 44` | `samplerHoldA` (script) |
 | SAMPLER mode, SHIFT + ACTIVE A | `NOTE 108` | `samplerRepeatA` (script) |
 | AUTO LOOP A | `CC 9` | `[Channel1]` `beatloop_size` |
@@ -84,6 +85,7 @@
 | Control | MIDI | Mixxx |
 |---|---|---|
 | ACTIVE B | `NOTE 45` | `bankB` (script) |
+| SHIFT + ACTIVE B | `NOTE 109` | `downbeatB` (script) |
 | SAMPLER mode ACTIVE B | `NOTE 46` | `samplerHoldB` (script) |
 | SAMPLER mode, SHIFT + ACTIVE B | `NOTE 110` | `samplerRepeatB` (script) |
 | AUTO LOOP B | `CC 11` | `[Channel2]` `beatloop_size` |
@@ -202,6 +204,7 @@ deliberate substitution, not an oversight.
 
   With ACTIVE lit a button that has something in it plays it for as long as it is held, at once, a loop from its 1 on the nearest beat; an empty one takes, as it does without. SHIFT + ACTIVE (repeat, for samples that are no loops) and SHIFT + AUTO LOOP (how loud the four are) stay what they are.
 - With 'pads take' off, or in a live-loop Mixxx that does not have it, an empty button of the samplers takes only the loop that the deck is playing just then: it blinks until the loop is there, the sampler goes on with it from the next beat, and the deck is quiet until the needle is lifted or AUTO LOOP is pushed, which brings the record back. The loop stays in the slot. The button stops it and plays it again, in time with whatever is playing then, and a new record on the deck does not stop it. If its beats come between those of what else plays, SHIFT + button moves it over by half a beat, and once more moves it back. Turned down to nothing it counts as stopped: the button starts it again, SHIFT + button empties the slot. The four buttons on the left take the loop of deck 1 only, those on the right that of deck 2.
+- SHIFT + ACTIVE in hot cue mode says: this is the 1. The numbered bar lines of the track on the deck move to the nearest beat; pressed between two lines, more than a third of a beat from both, the lines move by half a beat too. That is saved with the track. It is [ChannelN],beats_downbeat_here; in a Mixxx without that nothing happens. On thru it does what CUE does there: this beat of the record is the 1, and the track that is still loaded is left alone.
 
 ## Set at every start
 
@@ -236,8 +239,6 @@ no function at all. They are left free on purpose.
 - CROSSFADER (`CC 23`)
 - Mode Select A (`NOTE 25`)
 - Mode Select B (`NOTE 26`)
-- SHIFT + ACTIVE A (`NOTE 107`)
-- SHIFT + ACTIVE B (`NOTE 109`)
 - SHIFT + CH1 HI (`CC 79`)
 - SHIFT + CH1 LOW (`CC 83`)
 - SHIFT + CH1 MID (`CC 81`)

@@ -607,9 +607,21 @@ class TestPadsThatTake(unittest.TestCase):
         for name in ("pioneer-djm-t1.json", "reloop-ready.json"):
             p = Profile.load(os.path.join(os.path.dirname(self.PROFILE), name))
             xml, js, _fn = export_mixxx.export(p)
-            for word in self.WORDS:
+            for word in self.WORDS + ("beats_downbeat_here", "downbeat"):
                 self.assertNotIn(word, js, name)
                 self.assertNotIn(word, xml, name)
+
+    def test_shift_active_in_hot_cue_mode_says_where_the_one_is(self):
+        root = ET.fromstring(self.scripts()[2])
+        bound = {(c.findtext("status"), c.findtext("midino")): c.findtext("key")
+                 for c in root.findall(".//controls/control")}
+        for note, deck in (("0x6B", "A"), ("0x6D", "B")):
+            for status in ("0x90", "0x80"):
+                self.assertEqual(bound.get((status, note)), "DJMT1.downbeat" + deck)
+        # The three others of that button are what they were.
+        self.assertEqual([bound[("0x90", n)] for n in ("0x2B", "0x2C", "0x6C", "0x2D", "0x2E", "0x6E")],
+                         ["DJMT1.bankA", "DJMT1.samplerHoldA", "DJMT1.samplerRepeatA",
+                          "DJMT1.bankB", "DJMT1.samplerHoldB", "DJMT1.samplerRepeatB"])
 
     def test_the_doc_says_what_a_press_does(self):
         doc = os.path.join(os.path.dirname(self.HARNESS), "mapping_doc.py")
@@ -620,6 +632,8 @@ class TestPadsThatTake(unittest.TestCase):
         # The table belongs to its point of the list, so it is indented like that.
         self.assertIn("\n\n  | The sampler | a press | SHIFT + press |\n  |---|---|---|\n", r.stdout)
         self.assertIn("\n  | is ready | starts on the next 1 | empties it |\n", r.stdout)
+        self.assertIn("| SHIFT + ACTIVE A | `NOTE 107` | `downbeatA` (script) |", r.stdout)
+        self.assertNotIn("- SHIFT + ACTIVE A (`NOTE 107`)", r.stdout)
 
     @unittest.skipUnless(shutil.which("node"), "node is not installed")
     def test_switched_off_they_make_the_same_calls(self):

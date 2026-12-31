@@ -1264,6 +1264,34 @@ DJMT1.tapB = function (ch, ctrl, value, status) {
     engine.setValue("[Channel2]", "bpm_tap", down ? 1 : 0);
 };
 
+DJMT1.downbeatA = function (ch, ctrl, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (down && DJMT1.onThru("[Channel1]")) {
+        if (DJMT1.wax("[Channel1]", "count")) {
+            engine.setValue("[Channel1]", "wax_count_set", 1);
+        }
+        return;
+    }
+    if (down && engine.getValue("[Channel1]", "track_loaded") > 0) {
+        engine.setValue("[Channel1]", "beats_downbeat_here", 1);
+        engine.setValue("[Channel1]", "beats_downbeat_here", 0);
+    }
+};
+
+DJMT1.downbeatB = function (ch, ctrl, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (down && DJMT1.onThru("[Channel2]")) {
+        if (DJMT1.wax("[Channel2]", "count")) {
+            engine.setValue("[Channel2]", "wax_count_set", 1);
+        }
+        return;
+    }
+    if (down && engine.getValue("[Channel2]", "track_loaded") > 0) {
+        engine.setValue("[Channel2]", "beats_downbeat_here", 1);
+        engine.setValue("[Channel2]", "beats_downbeat_here", 0);
+    }
+};
+
 // Loop on/off, where 'on' means here and not where it was last time.
 
 DJMT1.loopA = function (ch, ctrl, value) {
