@@ -36,6 +36,18 @@ def _burst(seconds, tone_hz, decay, rng):
     return [(rng.random() * 2 - 1) * math.exp(-i / (decay * RATE)) for i in range(n)]
 
 
+_hiss = []
+
+
+def on_a_record(mono):
+    """With the hiss of a groove, which never stops: that is how the detector knows that the
+    needle is down (bpm/djmt1_needle.h)."""
+    if not _hiss:
+        _hiss.extend(noise(1.7, -76))
+    n = len(_hiss)
+    return [v + _hiss[i % n] for i, v in enumerate(mono)]
+
+
 def drums(bpm, seconds, level_db=-12.0, start_beat=0.0, seed=1):
     """A four-on-the-floor bar as mono floats: kick on every beat, snare on
     two and four, hats on the off-beats, a bass note that moves each bar."""
@@ -63,7 +75,7 @@ def drums(bpm, seconds, level_db=-12.0, start_beat=0.0, seed=1):
     for i in range(n):
         out[i] += 0.12 * math.sin(2 * math.pi * notes[int(i / (4 * beat)) % 4] * i / RATE)
     g = db(level_db) / 0.6
-    return [v * g for v in out]
+    return on_a_record([v * g for v in out])
 
 
 # Broken beats, a bar of four beats to a line: x a hit, o a soft one. 16 steps are
@@ -115,15 +127,15 @@ def breaks(name, bpm, seconds, level_db=-12.0, swing=0.0, drop=0.0, three=0.0, s
             add(start + k * bar * 3 / 16, hits[3], three)
             add(start + k * bar * 3 / 16, hits[2], three)
     g = db(level_db) / 0.6
-    return [v * g for v in out]
+    return on_a_record([v * g for v in out])
 
 
 def pad(seconds, level_db=-18.0):
     """A held chord: music with no beat in it."""
     n = int(seconds * RATE)
     g = db(level_db) / 3
-    return [g * (math.sin(2 * math.pi * 220.0 * i / RATE) + math.sin(2 * math.pi * 277.2 * i / RATE) +
-                 math.sin(2 * math.pi * 329.6 * i / RATE)) for i in range(n)]
+    return on_a_record([g * (math.sin(2 * math.pi * 220.0 * i / RATE) + math.sin(2 * math.pi * 277.2 * i / RATE) +
+                 math.sin(2 * math.pi * 329.6 * i / RATE)) for i in range(n)])
 
 
 def noise(seconds, level_db, seed=2, crackle_per_s=0.0):
@@ -136,6 +148,28 @@ def noise(seconds, level_db, seed=2, crackle_per_s=0.0):
         at, amp = rng.randrange(n - 8), (0.05 + 0.4 * rng.random() ** 2) * rng.choice((-1, 1))
         for i in range(8):
             out[at + i] += amp * (-0.7) ** i
+    return out
+
+
+def groove(seconds, level_db=-76.0, seed=4):
+    """A record with nothing on it: the hiss, quieter for a third of every turn,
+    and the rumble. Levels as measured on the owner's records on a T1."""
+    rng = random.Random(seed)
+    a, r = db(level_db) * math.sqrt(3.0), db(-47) * math.sqrt(2.0)
+    return [(rng.random() * 2 - 1) * a * (0.35 if i % 86400 < 28800 else 1) +
+            r * math.sin(2 * math.pi * 11 * i / RATE) for i in range(int(seconds * RATE))]
+
+
+def hand(seconds, seed=6):
+    """The needle in the air with a hand on it, as measured: it rumbles as loud
+    as quiet music and clicks, over what the mixer's input makes by itself."""
+    rng = random.Random(seed)
+    a, r = db(-103) * math.sqrt(3.0), db(-34) * math.sqrt(2.0)
+    out = [(rng.random() * 2 - 1) * a + r * math.sin(2 * math.pi * 7 * i / RATE)
+           for i in range(int(seconds * RATE))]
+    for at in range(0, len(out) - 480, RATE // 4):
+        for i in range(480):
+            out[at + i] += 0.02 * (rng.random() * 2 - 1) * math.exp(-i / 96.0)
     return out
 
 
@@ -221,6 +255,10 @@ class Detector(unittest.TestCase):
     def stereo(self, mono_or_pair, *args):
         pair = mono_or_pair if isinstance(mono_or_pair, tuple) else (mono_or_pair, mono_or_pair)
         return self.run_detector(s16(*pair), "--channels", "2", "--format", "s16", *args)[1]
+
+    def stereo24(self, mono, *args):
+        """The mixer's own format: 16 bits are not enough for its quietest."""
+        return self.run_detector(s24(mono, mono), "--channels", "2", *args)[1]
 
     def assert_tempo(self, lines, bpm, lock_by=12, tol=0.3):
         """Locked by LOCK_BY seconds, never unlocked after, and every locked
@@ -337,8 +375,27 @@ class Detector(unittest.TestCase):
         self.assert_never_locks(self.stereo([0.0] * (20 * RATE)), "silent")
 
     def test_noise_floor_is_silent(self):
-        # The mixer's idle inputs: about -83 dBFS.
-        self.assert_never_locks(self.stereo(noise(40, -83)), "silent")
+        # The mixer's idle inputs, as measured: hum, and next to no hiss.
+        hum = [db(-88) * math.sqrt(2.0) * math.sin(2 * math.pi * 60 * i / RATE) for i in range(40 * RATE)]
+        self.assert_never_locks(self.stereo24(mix(hum, noise(40, -102))), "silent")
+
+    def test_the_needle_in_the_hand_is_silence(self):
+        # Loud enough for music, and no groove under it: another record is coming.
+        audio = mix(drums(120.0, 40), groove(40)) + hand(6) + mix(drums(133.0, 25, seed=5), groove(25))
+        lines = self.stereo24(audio)
+        self.assert_tempo(lines[:40], 120.0)
+        self.assertEqual([s for s, _, _, _ in lines[42:46]], ["silent"] * 4)
+        self.assertGreater(min(level for _, _, _, level in lines[41:46]), -40)
+        self.assertEqual({s for s, _, _, _ in lines[46:52]}, {"listening"})
+        self.assert_tempo(lines[46:], 133.0, lock_by=14)
+
+    def test_a_stop_in_the_music_is_not_silence(self):
+        # Five seconds of nothing but groove, quieter than -60 dB: it is the same record.
+        quiet = [v - r for v, r in zip(groove(5), groove(5, level_db=-200))]
+        audio = mix(drums(120.0, 40), groove(40)) + quiet + mix(drums(120.0, 15, seed=5), groove(15))
+        lines = self.stereo24(audio)
+        self.assertLess(max(level for _, _, _, level in lines[41:44]), -70)
+        self.assert_tempo(lines, 120.0)
 
     def test_surface_noise_never_locks(self):
         self.assert_never_locks(self.stereo(noise(90, -48, crackle_per_s=4)), "listening")

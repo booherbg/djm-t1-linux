@@ -28,7 +28,7 @@ One line per deck per second of audio, flushed:
 
 | Field | |
 |---|---|
-| state | `silent`: level under `--silence`. `timecode`: a control record. `listening`: audio, but no tempo it would stand behind. `locked`: `bpm` is the tempo. |
+| state | `silent`: the needle is not in a groove that goes round ([how it knows](#is-the-needle-down)). `timecode`: a control record. `listening`: audio, but no tempo it would stand behind. `locked`: `bpm` is the tempo. |
 | bpm | two decimals; `0.00` unless locked |
 | confidence | 0 to 1: how well the last five seconds repeat at that tempo. It falls in a breakdown while the tempo is held. |
 | level | RMS of the deck's two channels over the second, dB below full scale (a full-scale sine reads -3.0) |
@@ -43,7 +43,6 @@ When no audio arrives at all for two seconds (nothing is capturing on device
 | `--range LO:HI` | The tempos reported, default `75:150`. See below. |
 | `--channels N` | Interleaved channels on stdin, default 6. With 2 there is one deck: `ffmpeg -i x.mp3 -ac 2 -ar 48000 -f s16le - \| djmt1-bpm --channels 2 --format s16`. |
 | `--format s24\|s16` | 3-byte or 2-byte little-endian samples, default `s24`. The rate is always 48 kHz. |
-| `--silence DB` | Below this a deck is silent, default -60. The mixer's idle inputs sit near -83. |
 | `--hold S` | How long a tempo is kept with no beat to hear, default 30. |
 | `--beats` | Also a line per beat (`1 beat 12.345`) and, before there is a tempo, per hit. |
 | `--key` | Also each deck's musical key. See [Key](#key) below. |
@@ -95,7 +94,8 @@ lags are noise.
   analysis starts again from those 5 s.
 - **Holding**: when the last 5 s no longer repeat at the tempo (a breakdown)
   the reading stays as it was for `--hold` seconds, then the state goes back
-  to listening. Three seconds of silence end it at once: the needle is up.
+  to listening. Three seconds with the needle up end it at once: what comes
+  next is another record. A stop in the music does not, however quiet it is.
 - **Changing its mind**: a different tempo that scores a quarter better than
   the held one for five seconds takes over (a first lock on a misleading
   intro, or the next record with no gap). So does one that has been the best
@@ -115,7 +115,7 @@ lags are noise.
   its last 5 s, and when it was away for longer than `--hold`, the same tempo
   is looked for first. After 90 s the music may have changed for good, and all
   of this ends. So a next record at exactly two thirds (three quarters, four
-  fifths...) of the last one, let in without three seconds of silence, can
+  fifths...) of the last one, let in without the needle up for three seconds, can
   take that long to be found; one at any other tempo is as quick as ever.
 - **Timecode**: a control record is a 1 kHz tone, left and right equally loud
   and a quarter cycle apart. A second in which 60% of the spectra are one tone
@@ -124,6 +124,31 @@ lags are noise.
 - **Not a beat**: a score counts only as far as the curve repeats at the beat
   itself and not just at a multiple. The click of a run-out groove, once per
   turn, would otherwise read 100.00 at 33 rpm.
+
+## Is the needle down?
+
+How loud it is does not say so. A hand on the tone arm makes the needle rumble
+as loud as quiet music, and click, and a stop in the music on a clean record
+is quieter than that. The first version went by the level, three seconds below
+-60 dB, and got both wrong: when the owner had the needle in the hand for six
+seconds, to change the stylus, it took that for music.
+
+But a groove hisses, all the time, also between two tracks and in the run-out.
+So `djmt1_needle.h` listens above 4 kHz, 10 ms at a time. On the owner's
+records, with a worn stylus and with a good one:
+
+| above 4 kHz, dB below full scale | |
+|---|---|
+| in the groove, in the quietest places of 55 minutes | -80 to -92, for 10 ms once -96 |
+| in the air, in the hand, or with the record held | -95 to -105, and clicks |
+| the mixer's input by itself | -103 to -105 |
+
+When there is no hiss for 0.24 of the last 0.34 s, the needle is up. That noticed
+the owner lifting the needle or holding the record eleven times out of eleven,
+after 0.22 to 0.36 s, and in the groove there were never two such blocks in a row. Mixxx's live loop goes by the same file.
+
+It takes a record. A player that makes no noise of its own, on a line input,
+sounds like a needle in the air wherever its music has nothing above 4 kHz.
 
 ## How well
 

@@ -12,7 +12,7 @@
 //   <deck> <state> <bpm> <confidence> <level>
 //   1 locked 124.02 0.71 -17.4
 //
-// state   silent     level under --silence
+// state   silent     the needle is not in a groove that goes round (djmt1_needle.h)
 //         timecode   a control record's carrier: never given a tempo
 //         listening  audio, but no tempo it would stand behind
 //         locked     bpm is the tempo; held through breakdowns for --hold s
@@ -58,6 +58,8 @@
 #endif
 #include "djmt1_bpm.h"
 
+#include "djmt1_needle.h"
+
 /* Working space too big for the stack: one for each thread that feeds a deck. */
 #define SCRATCH static _Thread_local
 
@@ -91,6 +93,7 @@
 #define TONE_BIN_LO 11          /* a control record's carrier: 250 Hz... */
 #define TONE_BIN_HI 128         /* ...to 3 kHz (1 kHz at 33 rpm, 0% pitch) */
 #define ODF_FLOOR 0.02          /* least onset-curve variance worth analysing */
+#define REF_FLOOR 0.001         /* -60 dB: music quieter than that is not scaled up */
 
 /* Thresholds on the comb score (README.md says how they were set). */
 #define SCORE_LOCK 0.20         /* to lock */
@@ -108,7 +111,6 @@
 
 struct config {
 	double bpm_lo, bpm_hi;
-	double silence_db;
 	int hold_s;
 	int channels;
 	int bytes;              /* per sample: 2 or 3 */
@@ -143,6 +145,8 @@ struct deck {
 	double sum_l2, sum_r2, sum_lr;
 	int frames, tonal;
 	/* decisions */
+	struct djmt1_needle needle;
+	int up;                 /* frames of this second for which it was up */
 	int silent_run, tc_run;
 	int locked;
 	double bpm, conf;
@@ -270,7 +274,7 @@ static void deck_beats(struct deck *d, int number, const struct config *cfg, dou
  * One 43 ms spectrum, every 5 ms: add a point to the onset curve, and note
  * whether the frame was a single tone (a control record's carrier).
  */
-static void deck_frame(struct deck *d, int number, const struct config *cfg, double floor_rms)
+static void deck_frame(struct deck *d, int number, const struct config *cfg)
 {
 	SCRATCH float re[FFT_N], im[FFT_N];
 	float power[FFT_N / 2];
@@ -311,8 +315,8 @@ static void deck_frame(struct deck *d, int number, const struct config *cfg, dou
 	d->ref *= 0.9995f;      /* falls by half in 7 s */
 	if (rms > d->ref)
 		d->ref = (float)rms;
-	if (d->ref < floor_rms)
-		d->ref = (float)floor_rms;
+	if (d->ref < REF_FLOOR)
+		d->ref = REF_FLOOR;
 	now = d->feat[d->feat_pos];
 	then = d->feat[(d->feat_pos + 1) % (FLUX_LAG + 1)];
 	for (b = 0; b < NBANDS; b++) {
@@ -336,8 +340,11 @@ static void deck_frame(struct deck *d, int number, const struct config *cfg, dou
 }
 
 static void deck_sample(struct deck *d, int number, const struct config *cfg,
-			float l, float r, double floor_rms)
+			float l, float r)
 {
+	const float frame[2] = { l, r };
+
+	d->up += djmt1_needle_feed(&d->needle, frame, 1);
 	d->sum_l2 += (double)l * l;
 	d->sum_r2 += (double)r * r;
 	d->sum_lr += (double)l * r;
@@ -362,7 +369,7 @@ static void deck_sample(struct deck *d, int number, const struct config *cfg,
 	if (++d->hop_fill < HOP)
 		return;
 	d->hop_fill = 0;
-	deck_frame(d, number, cfg, floor_rms);
+	deck_frame(d, number, cfg);
 }
 
 /*
@@ -886,13 +893,14 @@ static void deck_second(struct deck *d, int number, const struct config *cfg)
 	double balance = d->sum_l2 > 0 && d->sum_r2 > 0 ?
 		fabs(10 * log10(d->sum_l2 / d->sum_r2)) : 99;
 	int quadrature = fabs(corr) < 0.3 && balance < 6;
+	int silent = d->up > RATE / 2;
 	const char *state;
 
 	d->sum_l2 = d->sum_r2 = d->sum_lr = 0;
-	d->frames = d->tonal = 0;
+	d->frames = d->tonal = d->up = 0;
 
-	if (level < cfg->silence_db) {
-		/* A gap of a second or two is part of the music; more is not. */
+	if (silent) {
+		/* A record that is held for a second or two is the same one afterwards. */
 		if (++d->silent_run >= 3) {
 			deck_forget(d);
 			d->tc_run = 0;
@@ -926,7 +934,7 @@ static void deck_second(struct deck *d, int number, const struct config *cfg)
 		}
 	}
 	d->listening = !strcmp(state, "listening");
-	d->hears = level < cfg->silence_db ? DJMT1_SILENCE : d->tc_run ? DJMT1_TIMECODE : DJMT1_MUSIC;
+	d->hears = silent ? DJMT1_SILENCE : d->tc_run ? DJMT1_TIMECODE : DJMT1_MUSIC;
 	d->level = level;
 	if (cfg->quiet)
 		return;
@@ -943,7 +951,6 @@ static void deck_second(struct deck *d, int number, const struct config *cfg)
 struct djmt1_beats {
 	struct config cfg;
 	struct deck deck;
-	double floor_rms;
 	int in_second;
 };
 
@@ -957,9 +964,9 @@ struct djmt1_beats *djmt1_beats_new(void)
 	if (!ready)
 		tables_init();
 	ready = 1;
-	b->cfg = (struct config){ .bpm_lo = 75, .bpm_hi = 150, .silence_db = -60,
-				  .hold_s = 30, .channels = 2, .beats = 1, .quiet = 1 };
-	b->floor_rms = pow(10, b->cfg.silence_db / 20);
+	b->cfg = (struct config){ .bpm_lo = 75, .bpm_hi = 150, .hold_s = 30,
+				  .channels = 2, .beats = 1, .quiet = 1 };
+	djmt1_needle_start(&b->deck.needle, RATE);
 	b->deck.level = -120;
 	return b;
 }
@@ -1005,7 +1012,7 @@ void djmt1_beats_feed(struct djmt1_beats *b, const float *stereo, int frames)
 	int i;
 
 	for (i = 0; i < frames; i++) {
-		deck_sample(&b->deck, 1, &b->cfg, stereo[2 * i], stereo[2 * i + 1], b->floor_rms);
+		deck_sample(&b->deck, 1, &b->cfg, stereo[2 * i], stereo[2 * i + 1]);
 		if (++b->in_second == RATE) {
 			b->in_second = 0;
 			deck_second(&b->deck, 1, &b->cfg);
@@ -1047,7 +1054,6 @@ static void usage(FILE *f)
 	      "  --channels N    interleaved channels on stdin (default 6: deck 1 is\n"
 	      "                  channels 1-2, deck 2 is 3-4). 2 is one deck, for tests.\n"
 	      "  --format F      s24 (3 bytes, little-endian; default) or s16\n"
-	      "  --silence DB    below this level a deck is silent (default -60)\n"
 	      "  --hold S        seconds a tempo is kept with no beat to hear (default 30)\n"
 	      "  --beats         also print each beat (and, before there is a tempo, each hit)\n"
 	      "  --beat-lead MS  print a beat this long before it is heard (default 0)\n"
@@ -1059,13 +1065,12 @@ static void usage(FILE *f)
 
 int main(int argc, char **argv)
 {
-	struct config cfg = { .bpm_lo = 75, .bpm_hi = 150, .silence_db = -60, .hold_s = 30, .channels = 6, .bytes = 3 };
+	struct config cfg = { .bpm_lo = 75, .bpm_hi = 150, .hold_s = 30, .channels = 6, .bytes = 3 };
 	static struct deck deck[2];
 	static struct key_deck keys[2];
 	static unsigned char buf[65536];
 	size_t have = 0, frame_bytes;
 	long in_second = 0;
-	double floor_rms;
 	int ndecks, i, idle = 0;
 
 	for (i = 1; i < argc; i++) {
@@ -1098,9 +1103,6 @@ int main(int argc, char **argv)
 		} else if (!strcmp(a, "--format")) {
 			cfg.bytes = !strcmp(v, "s16") ? 2 : !strcmp(v, "s24") ? 3 : 0;
 			i++;
-		} else if (!strcmp(a, "--silence")) {
-			cfg.silence_db = atof(v);
-			i++;
 		} else if (!strcmp(a, "--beat-lead")) {
 			cfg.lead = atof(v) * FPS / 1000;
 			i++;
@@ -1118,8 +1120,9 @@ int main(int argc, char **argv)
 	}
 	ndecks = cfg.channels >= 4 ? 2 : 1;
 	frame_bytes = (size_t)cfg.channels * cfg.bytes;
-	floor_rms = pow(10, cfg.silence_db / 20);
 	tables_init();
+	for (i = 0; i < ndecks; i++)
+		djmt1_needle_start(&deck[i].needle, RATE);
 	if (cfg.key)
 		key_tables_init();
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1188,7 +1191,7 @@ int main(int argc, char **argv)
 					l = (float)(int16_t)(q[0] | q[1] << 8) / 32768.0f;
 					r = (float)(int16_t)(q[2] | q[3] << 8) / 32768.0f;
 				}
-				deck_sample(&deck[i], i + 1, &cfg, l, r, floor_rms);
+				deck_sample(&deck[i], i + 1, &cfg, l, r);
 				if (cfg.key)
 					key_sample(&keys[i], l, r);
 			}
