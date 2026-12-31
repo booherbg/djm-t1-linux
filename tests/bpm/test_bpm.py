@@ -81,6 +81,7 @@ BREAKS = {
     "half time": [("x.........o.....", "........x.......", "x.x.x.x.x.x.x.x.", "x.....x.........")],
     "12/8": [("x.....x.....", "...x.....x..", "xoxxoxxoxxox", "x.....x....x")],
     "four": [("x...x...x...x...", "....x.......x...", "..x...x...x...x.", "x.......x.......")],
+    "none": [("." * 16,) * 4],
 }
 
 
@@ -271,6 +272,31 @@ class Detector(unittest.TestCase):
         # little better from then on, and would have taken over after some 20 s.
         audio = breaks("four", 96.0, 60) + breaks("four", 96.0, 25, three=0.25)
         self.assert_tempo(self.stereo(audio), 96.0)
+
+    def test_a_line_in_threes_does_not_take_over_when_the_drums_stop(self):
+        # House at 119.6 with a line every three sixteenths, as an echo of a dotted
+        # eighth makes it. For 25 s that line is all there is, and by itself it is a
+        # beat at two thirds of the tempo (79.73).
+        line = breaks("none", 119.6, 115, three=0.12)
+        beat = breaks("four", 119.6, 115)
+        beat[60 * RATE:85 * RATE] = [0.0] * (25 * RATE)
+        self.assert_tempo(self.stereo(mix(line, beat)), 119.6)
+
+    def test_two_thirds_of_the_tempo_from_the_next_record(self):
+        # The same two tempos, but as two records, the second let in without a gap:
+        # it is found as well, though later than any other tempo would be.
+        audio = drums(120.0, 40) + drums(80.0, 112, seed=5)
+        lines = self.stereo(audio)
+        self.assert_tempo(lines[:40], 120.0)
+        self.assert_tempo(lines[40 + 100:], 80.0, lock_by=1)
+        self.assertNotIn(80.0, [round(b) for _, b, _, _ in lines[:40 + 60]], "taken for a breakdown")
+
+    def test_another_tempo_from_the_next_record(self):
+        # Any other tempo is as quick to be found as ever, after however long.
+        audio = drums(120.0, 60) + drums(133.0, 25, seed=5)
+        lines = self.stereo(audio)
+        self.assert_tempo(lines[:60], 120.0)
+        self.assert_tempo(lines[78:], 133.0, lock_by=1)
 
     def test_quiet_noisy_record(self):
         audio = mix(drums(126.0, 25, level_db=-36), noise(25, -62, crackle_per_s=2))

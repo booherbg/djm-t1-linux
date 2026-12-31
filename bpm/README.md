@@ -107,6 +107,16 @@ lags are noise.
   thirds, three and four fifths... of the tempo) how much better the held
   one fitted is added up, the last 40 s counting most, and only when the
   other has made up for it does it take over.
+- **In a breakdown**: a tempo that was heard for 30 s is this music's own. Once
+  its beat fits half as well as it usually does, none of the usual mix-ups
+  takes over, however well it fits: the echo of a dotted note, with no drums
+  over it, is a beat of its own at two thirds of the tempo. While the beat is
+  away the tempo hardly moves. When it is back the analysis starts again from
+  its last 5 s, and when it was away for longer than `--hold`, the same tempo
+  is looked for first. After 90 s the music may have changed for good, and all
+  of this ends. So a next record at exactly two thirds (three quarters, four
+  fifths...) of the last one, let in without three seconds of silence, can
+  take that long to be found; one at any other tempo is as quick as ever.
 - **Timecode**: a control record is a 1 kHz tone, left and right equally loud
   and a quarter cycle apart. A second in which 60% of the spectra are one tone
   between 250 Hz and 3 kHz, and the two channels are uncorrelated, is
@@ -157,6 +167,14 @@ One file got worse: an acid track with a line of three sixteenths, at 127,
 has a passage of 50 s in which 84.7 fits a little better. It loses the tempo
 there if it has not been held for a minute by then; the first version never
 did.
+
+Staying put in a breakdown came later (31 December 2026), after a house record
+at 119.6 had read 79.8 on the box for 46 s, and for 101 s on its second time
+round, each time while the kick was away. Now neither, and while the beat is
+there or not the tempo stays within 0.06 BPM (before: 0.10). The other side of
+that record, not known when it was written, reads the same as before. So do
+these 610 runs, but for one passage of an acid track that is no longer lost
+(times it went from the right tempo to another, octaves counted: 32, now 31).
 
 Where the reading and Mixxx still disagree, the tempo was measured a third
 way (the kick band's autocorrelation at 16 and 32 beats). Of the 9 held-out

@@ -80,6 +80,11 @@
 #define ALT_SLOW 10             /* s another tempo fits best before it takes over */
 #define RIVALS 6                /* the parts of a tempo it gets taken for */
 #define LEDGER 40.0             /* s for which it counts that it fitted better than they did */
+#define PROVEN 30               /* s a tempo has to have been heard to be this music's own */
+#define AWAY 0.5                /* its beat is away when it fits this little of what is usual, */
+#define BACK 0.8                /* and back at this much of it */
+#define AWAY_MAX 90             /* s for which no part of it is taken instead */
+#define HOME_SHARE 0.75         /* found again when it fits this share of what a part of it does */
 #define HINT_SPAN 0.06          /* a hint: look within this fraction of it */
 #define HINT_MIN (3 * FPS)      /* and lock on a stretch this short */
 #define TRACK_SPAN 0.08         /* locked: follow within this fraction */
@@ -148,6 +153,10 @@ struct deck {
 	int shift_run, alt_run, alt_clear;
 	double alt_bpm;
 	double ledger[RIVALS];  /* locked: how much better the tempo held has fitted, summed */
+	int heard;              /* locked: seconds in which the tempo held was there to be heard */
+	double home;            /* the tempo this music has shown for PROVEN seconds; 0: none yet */
+	double usual;           /* how well it fits five seconds, as a rule */
+	int away;               /* seconds since it last did; below 0: back, and that many to go */
 	double hint;            /* the tempo is near this, says the DJ; 0: not said */
 	/* beats: positions are frames of the onset curve, where a hit peaks */
 	int phased;
@@ -528,26 +537,53 @@ static void ledger_add(struct deck *d, const float *r, int lmax)
 		d->ledger[i] += held - comb_near(r, lmax, d->bpm * rival[i]) - d->ledger[i] / LEDGER;
 }
 
-/* Whether the tempo held is still owed more than another one has shown. */
-static int ledger_holds(const struct deck *d, double bpm)
+/* Which part of the tempo OF this is, as an index into rival, or -1. */
+static int part_of(double bpm, double of)
 {
 	int i;
 
 	for (i = 0; i < RIVALS; i++)
-		if (fabs(bpm / (d->bpm * rival[i]) - 1) < 0.02)
-			return d->ledger[i] > 0;
-	return 0;
+		if (of > 0 && fabs(bpm / (of * rival[i]) - 1) < 0.02)
+			return i;
+	return -1;
 }
 
-static void deck_forget(struct deck *d)
+/*
+ * A tempo that has proven itself is not up for discussion while its beat is
+ * away. What plays on in a breakdown is a line in threes, the echo of a dotted
+ * note, and that is a beat of its own at two thirds or four thirds of the tempo.
+ */
+static int home_away(const struct deck *d)
+{
+	return d->home > 0 && d->away > 0 && d->away <= AWAY_MAX;
+}
+
+/* Whether the tempo held is still owed more than another one has shown. */
+static int ledger_holds(const struct deck *d, double bpm)
+{
+	int i = part_of(bpm, d->bpm);
+
+	return i >= 0 && (d->ledger[i] > 0 || home_away(d));
+}
+
+/* The tempo is lost, but the music goes on: what it was is still known. */
+static void deck_lose(struct deck *d)
 {
 	d->locked = 0;
 	d->hold = 0;
 	d->shift_run = d->alt_run = d->alt_clear = 0;
+	d->heard = 0;
 	d->cand[0] = d->cand[1] = d->cand[2] = 0;
 	d->odf_from = d->odf_count;
 	d->phased = 0;
 	d->jump_run = 0;
+}
+
+/* What comes next has nothing to do with what was. */
+static void deck_forget(struct deck *d)
+{
+	deck_lose(d);
+	d->home = 0;
 }
 
 /*
@@ -686,6 +722,19 @@ static void deck_track(struct deck *d, const struct config *cfg)
 	d->cand[0] = free_e.bpm; d->cand_score[0] = free_e.score;
 
 	if (!d->locked) {
+		/* After a long breakdown: the music's own tempo again, not a part of it. */
+		d->away++;
+		if (home_away(d) && free_e.score >= SCORE_LOCK && part_of(free_e.bpm, d->home) >= 0) {
+			struct estimate own = comb_search(r, lmax, d->home * 0.98, d->home * 1.02);
+
+			if (own.score < SCORE_LOCK || own.score < HOME_SHARE * free_e.score) {
+				d->conf = 0;
+				return;
+			}
+			free_e = own;
+			d->cand[0] = own.bpm;
+			d->cand_score[0] = own.score;
+		}
 		d->conf = score_conf(free_e.score);
 		/* With a hint there is little left to get wrong: twice running will do. */
 		if (free_e.score >= SCORE_LOCK && d->cand_score[1] >= SCORE_LOCK &&
@@ -697,6 +746,9 @@ static void deck_track(struct deck *d, const struct config *cfg)
 			d->hold = 0;
 			d->anchor = d->odf_from;
 			d->shift_run = d->alt_run = d->alt_clear = 0;
+			d->heard = d->away = 0;
+			if (!close_to(d->bpm, d->home, TRACK_SPAN))
+				d->home = 0;
 			memset(d->ledger, 0, sizeof(d->ledger));
 		}
 		return;
@@ -745,19 +797,46 @@ static void deck_track(struct deck *d, const struct config *cfg)
 	 * stretch goes on fitting for many seconds on what came before.
 	 */
 	if (trk.score >= SCORE_HOLD && now >= SCORE_HOLD) {
-		/* Small moves are eased, so the last digits do not dance. */
+		/*
+		 * Small moves are eased, so the last digits do not dance: the more so in
+		 * a breakdown and just after it, when there is little to go by.
+		 */
 		if (close_to(trk.bpm, d->bpm, 0.004))
-			d->bpm += 0.5 * (trk.bpm - d->bpm);
+			d->bpm += (d->away ? 0.1 : 0.5) * (trk.bpm - d->bpm);
 		else
 			d->bpm = trk.bpm;
 		d->conf = score_conf(now < trk.score ? now : trk.score);
 		d->hold = 0;
+		if (++d->heard == PROVEN)
+			d->usual = now;
+		if (d->heard >= PROVEN)
+			d->home = d->bpm;
 	} else {
 		d->conf *= 0.9;
 		if (++d->hold > cfg->hold_s) {
-			deck_forget(d);
+			deck_lose(d);
 			d->conf = 0;
 			return;
+		}
+	}
+
+	if (d->home > 0) {
+		if (now >= (d->away > 0 ? BACK : AWAY) * d->usual) {
+			d->usual += 0.05 * (now - d->usual);
+			/* Back again. What was heard without it says nothing. */
+			if (d->away >= WIN_SHORT / FPS) {
+				d->odf_from = d->anchor = d->odf_count - WIN_SHORT;
+				d->alt_run = d->alt_clear = d->shift_run = 0;
+				d->away = (WIN_SHORT - WIN_LONG) / FPS;
+				return;
+			}
+			d->away = d->away < 0 ? d->away + 1 : 0;
+		} else {
+			d->away = d->away < 0 ? 1 : d->away + 1;
+			if (d->away > AWAY_MAX) {
+				d->usual = now;         /* this is how the music goes now */
+				d->away = 0;
+			}
 		}
 	}
 
@@ -768,9 +847,10 @@ static void deck_track(struct deck *d, const struct config *cfg)
 	 * best fit of all for ten. The second is how a broken beat gets from
 	 * a first reading at two thirds or four fifths to its tempo, once
 	 * the bars have been heard: the two fit about equally. The same ten
-	 * seconds are not enough against a tempo that has long fitted better.
+	 * seconds are not enough against a tempo that has long fitted better,
+	 * nor five against one that has proven itself, if it is a part of it.
 	 */
-	if (n == WIN_LONG && free_e.bpm > 0)
+	if (n == WIN_LONG && free_e.bpm > 0 && !home_away(d))
 		ledger_add(d, r, lmax);
 	if (free_e.score >= SCORE_LOCK && !close_to(free_e.bpm, d->bpm, 0.04) &&
 	    (d->alt_run == 0 || close_to(free_e.bpm, d->alt_bpm, 0.01))) {
@@ -779,10 +859,12 @@ static void deck_track(struct deck *d, const struct config *cfg)
 		d->alt_run++;
 		d->alt_clear = free_e.score > 1.25 * trk.score ? d->alt_clear + 1 : 0;
 		/* Not to the octave below a record pitched out of the range, though. */
-		if (d->alt_clear >= 5 ||
+		if ((d->alt_clear >= 5 && !(home_away(d) && ledger_holds(d, free_e.bpm))) ||
 		    (d->alt_run >= ALT_SLOW && !close_to(2 * free_e.bpm, d->bpm, 0.04) &&
 		     !close_to(free_e.bpm, 2 * d->bpm, 0.04) && !ledger_holds(d, free_e.bpm))) {
 			d->bpm = free_e.bpm;
+			d->heard = 0;
+			d->home = 0;
 			d->conf = score_conf(free_e.score);
 			d->anchor = d->odf_count - (n < 8 * FPS ? n : 8 * FPS);
 			d->hold = 0;
@@ -910,6 +992,8 @@ void djmt1_beats_hint(struct djmt1_beats *b, double bpm)
 	d->locked = 0;
 	d->hold = 0;
 	d->shift_run = d->alt_run = d->alt_clear = 0;
+	d->heard = 0;
+	d->home = 0;
 	d->cand[0] = d->cand[1] = d->cand[2] = 0;
 	d->phased = 0;
 	d->jump_run = 0;
