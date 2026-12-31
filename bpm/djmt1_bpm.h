@@ -41,6 +41,16 @@ void djmt1_beats_reset(struct djmt1_beats *b);  /* forget the tempo; frames coun
  * hint gets none at all: reset, or hint 0, when the record changes.
  */
 void djmt1_beats_hint(struct djmt1_beats *b, double bpm);
+/*
+ * The DJ has tapped along with the beat: TAPS times, three or more, about so
+ * fast, and one of the beats was at this frame (from the first one fed). Nobody
+ * taps to the millisecond, so what has been heard already is searched for the
+ * beats that are about there. The tempo and the beat are there at once, from
+ * then on better every second, and after eight seconds followed as any other.
+ * Another tempo is not looked for until the music has stopped, or for 45 s.
+ * If there is nothing to go by they are as tapped.
+ */
+void djmt1_beats_tap(struct djmt1_beats *b, double bpm, double beat, int taps);
 void djmt1_beats_feed(struct djmt1_beats *b, const float *stereo, int frames);
 void djmt1_beats_get(const struct djmt1_beats *b, struct djmt1_beats_state *state);
 

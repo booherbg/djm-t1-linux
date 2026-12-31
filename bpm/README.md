@@ -355,6 +355,32 @@ at all, and a broken beat with a hint at four fifths of its tempo reads four
 fifths. It does not make a tempo out of noise, a run-out groove or a control
 record (the material above, with hints of 100 and 128).
 
+## Tapped along (the library)
+
+`djmt1_beats_tap(b, bpm, beat, taps)` is for a DJ who hears the beat before the
+detector does and taps along with it: three taps or more, about so fast, and
+one of the beats about there. The tempo and the beat are there at once. Nobody
+taps to the millisecond, so in what has been heard already the beats are looked
+for that are near the taps and have the most in them, for eight seconds once a
+second. From then on the tempo is followed as any other, for 45 s within 6% of
+what was tapped. Where the beat is, the DJ has said: it is followed near there
+only, until the music stops or another tempo is found, for of a drum on the
+beat and a louder one between the beats they know which is which.
+
+In a trial the needle came down in the middle of 514 tracks of some 90 genres, and
+somebody tapped along who is off by 18 ms each time, and by up to 30 ms always.
+For the 139 of them with one steady tempo:
+
+| | tempo right after (median) | in 8 of 10 after | never within 30 s | beat within 30 ms |
+|---|---|---|---|---|
+| not tapped | 8 s | 17 s | 8 | 80% of the time |
+| 3 taps | 3.1 s | 5 s | 2 | 88 to 94% |
+| 4 taps | 3.6 s, 0.2 s after the last one | 4.4 s | 1 | " |
+| 6 taps | 4.5 s | | 0 | " |
+
+Over all 514, many of them played by hand or with a tempo that changes, the
+right tempo was there for 56% of the first 30 s instead of 37%.
+
 ## Key
 
 With `--key` there are further lines, when a deck's reading changes and every

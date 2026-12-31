@@ -90,6 +90,14 @@
 #define HOME_SHARE 0.75         /* found again when it fits this share of what a part of it does */
 #define HINT_SPAN 0.06          /* a hint: look within this fraction of it */
 #define HINT_MIN (3 * FPS)      /* and lock on a stretch this short */
+#define TAP_S 8                 /* s for which the beat is looked for near where the DJ tapped it, */
+#define TAP_HINT 45             /* and for which their tempo is a hint */
+#define TAP_WIN (12 * FPS)      /* in as much as this of what has been heard */
+#define TAP_TEMPO 2.8           /* frames that a tap is off by: the tempo is as good as that makes it */
+#define TAP_PLACE 5.0           /* and all of them together, about */
+#define TAP_COST 0.15           /* the price of being so far from the taps */
+#define TAP_LOW 0.6             /* LOW_WEIGHT, for this: they are on the beat already */
+#define TAP_NEAR 0.12           /* the beat is followed within this part of one from where they put it */
 #define TRACK_SPAN 0.08         /* locked: follow within this fraction */
 #define GAP 5                   /* s without its beat, and it may be other music that comes: */
 #define SAME 0.02               /* then a tempo further away than this is another one */
@@ -171,6 +179,10 @@ struct deck {
 	double usual;           /* how well it fits five seconds, as a rule */
 	int away;               /* seconds since it last did; below 0: back, and that many to go */
 	double hint;            /* the tempo is near this, says the DJ; 0: not said */
+	int tapped;             /* seconds left of TAP_S */
+	int tap_hint;           /* and of TAP_HINT; 0: the hint is no tap */
+	int said;               /* the DJ has said where the beat is: it stays there */
+	double tap_period, tap_place, tap_sure; /* what the DJ tapped: frames of the onset curve, and a share */
 	/* beats: positions are frames of the onset curve, where a hit peaks */
 	int phased;
 	double next_beat, told_beat;
@@ -618,6 +630,17 @@ static void deck_lose(struct deck *d)
 	d->phased = 0;
 	d->jump_run = 0;
 	d->stopped = 0;
+	d->tapped = 0;
+	d->said = 0;
+}
+
+/* What the DJ has tapped was said of what they heard then. */
+static void tap_over(struct deck *d)
+{
+	d->tapped = 0;
+	if (d->tap_hint)
+		d->hint = 0;
+	d->tap_hint = 0;
 }
 
 /* What comes next has nothing to do with what was. */
@@ -625,6 +648,7 @@ static void deck_forget(struct deck *d)
 {
 	deck_lose(d);
 	d->home = 0;
+	tap_over(d);
 }
 
 /*
@@ -639,6 +663,7 @@ static void deck_stop(struct deck *d)
 
 	d->home = 0;
 	d->heard = d->away = 0;
+	tap_over(d);
 	if (!d->locked)
 		return;
 	d->stopped = 1;
@@ -650,39 +675,105 @@ static void deck_stop(struct deck *d)
 			d->ledger[i] = LEDGER_LEFT;
 }
 
+/* The last N frames of the onset curve, the lowest bands counting extra, without their local average. */
+static void hits(const struct deck *d, float *y, int n, double low)
+{
+	SCRATCH double cum[TAP_WIN + 1];
+	const int half = 2 * FPS / 5;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		long f = d->odf_count - n + i;
+
+		y[i] = (float)(d->odf[f & (ODF_N - 1)] + low * d->low[f & (ODF_N - 1)]);
+	}
+	for (cum[0] = 0, i = 0; i < n; i++)
+		cum[i + 1] = cum[i] + y[i];
+	for (i = 0; i < n; i++) {
+		int a = i < half ? 0 : i - half, e = i + half + 1 > n ? n : i + half + 1;
+		double v = y[i] - (cum[e] - cum[a]) / (e - a);
+
+		y[i] = v > 0 ? (float)v : 0;
+	}
+}
+
+/* What there is at every PERIOD frames of y, one of them at AT: the sum, and how many. */
+static double at_beats(const float *y, int n, double at, double period, int *beats)
+{
+	double sum = 0, t;
+
+	*beats = 0;
+	for (t = at + ceil((1 - at) / period) * period; t < n - 2; t += period, ++*beats) {
+		int k = (int)t;
+
+		sum += y[k] + (t - k) * (y[k + 1] - y[k]);
+	}
+	return sum;
+}
+
+/*
+ * The DJ has tapped along. The taps are off by 20 ms or so each, and all of them by about as much
+ * again, but the beats that are meant are near them: of all that are, those with the most in them.
+ */
+static void tap_fit(struct deck *d)
+{
+	SCRATCH float y[TAP_WIN];
+	long have = d->odf_count - d->odf_from;
+	int n = have < TAP_WIN ? (int)have : TAP_WIN, i, k, beats;
+	double from = d->odf_count - n, best = -HUGE_VAL, period = d->tap_period, place = d->tap_place, rms = 0;
+
+	hits(d, y, n, TAP_LOW);
+	for (i = 0; i < n; i++)
+		rms += y[i] * y[i];
+	rms = n > 0 ? sqrt(rms / n) : 0;
+	for (i = -30; i <= 30 && rms > 0; i++) {
+		double p = d->tap_period * (1 + 0.1 * i * d->tap_sure);
+
+		for (k = -30; k <= 30; k++) {
+			double a = d->tap_place + 0.1 * k * TAP_PLACE;
+			double s = at_beats(y, n, a - from, p, &beats) / rms;
+
+			if (beats < 2)
+				continue;
+			/* So many hits say as much as their number, but noise adds up to its root. */
+			s = s / sqrt(6.0 * beats) - TAP_COST * 0.01 * (i * i + k * k);
+			if (s > best) {
+				best = s;
+				period = p;
+				place = a;
+			}
+		}
+	}
+	d->bpm = 60.0 * FPS / period;
+	d->next_beat = place;
+	while (d->next_beat - ONSET_LATE < d->odf_count)
+		d->next_beat += period;
+}
+
+/* How far this is from the nearest of beats that are PERIOD apart, one of them at 0. */
+static double from_beat(double at, double period)
+{
+	return at - period * floor(at / period + 0.5);
+}
+
 /*
  * Where in the beat the hits fall: lay the last seconds over themselves one beat
  * at a time, recent beats counting most, and take the place where the most lands.
  * The lowest bands count extra, or the hats between the beats would win at times.
+ * If the DJ has said where the beat is, only near there: of a drum on the beat and a
+ * louder one between the beats they know which is which.
  * Returns the last beat's position, in frames, or -1.
  */
 static double beat_place(const struct deck *d)
 {
 	SCRATCH float y[PHASE_WIN];
-	const int half = 2 * FPS / 5;
 	double period = 60.0 * FPS / d->bpm, best = 0, at = -1, prev = 0, cur = 0, next;
 	long have = d->odf_count - d->odf_from;
-	int n = have < PHASE_WIN ? (int)have : PHASE_WIN, i, b, p, steps = (int)ceil(period);
+	int n = have < PHASE_WIN ? (int)have : PHASE_WIN, b, p, steps = (int)ceil(period);
 
 	if (n < 3 * period)
 		return -1;
-	for (i = 0; i < n; i++) {
-		long f = d->odf_count - n + i;
-
-		y[i] = (float)(d->odf[f & (ODF_N - 1)] + LOW_WEIGHT * d->low[f & (ODF_N - 1)]);
-	}
-	{
-		SCRATCH double cum[PHASE_WIN + 1];
-
-		for (cum[0] = 0, i = 0; i < n; i++)
-			cum[i + 1] = cum[i] + y[i];
-		for (i = 0; i < n; i++) {
-			int a = i < half ? 0 : i - half, e = i + half + 1 > n ? n : i + half + 1;
-			double v = y[i] - (cum[e] - cum[a]) / (e - a);
-
-			y[i] = v > 0 ? (float)v : 0;
-		}
-	}
+	hits(d, y, n, LOW_WEIGHT);
 	/* p frames before the newest; one step past either end, to interpolate */
 	for (p = -1; p <= steps; p++) {
 		double w = 1;
@@ -697,7 +788,8 @@ static double beat_place(const struct deck *d)
 			if (k + 1 < n)
 				next += w * (y[k] + (t - k) * (y[k + 1] - y[k]));
 		}
-		if (p >= 1 && cur > best && cur >= prev && cur >= next) {
+		if (p >= 1 && cur > best && cur >= prev && cur >= next &&
+		    (!d->said || fabs(from_beat(d->odf_count - 2 - p - d->next_beat, period)) < TAP_NEAR * period)) {
 			double curve = prev - 2 * cur + next;
 
 			best = cur;
@@ -721,11 +813,7 @@ static void beat_follow(struct deck *d, const struct config *cfg)
 		d->phased = 1;
 		d->jump_run = 0;
 	} else {
-		off = fmod(place - d->next_beat, period);
-		if (off > period / 2)
-			off -= period;
-		if (off < -period / 2)
-			off += period;
+		off = from_beat(place - d->next_beat, period);
 		if (fabs(off) < 0.12 * period) {
 			d->next_beat += 0.5 * off;
 			d->jump_run = 0;
@@ -779,6 +867,13 @@ static void deck_track(struct deck *d, const struct config *cfg)
 	long have = d->odf_count - d->odf_from;
 	int n, lmax;
 
+	if (d->tapped) {
+		d->tapped--;
+		tap_fit(d);
+		return;
+	}
+	if (d->tap_hint && !--d->tap_hint)
+		d->hint = 0;
 	if (d->stopped) {
 		d->conf *= 0.9;
 		if (++d->hold > cfg->hold_s) {
@@ -815,7 +910,7 @@ static void deck_track(struct deck *d, const struct config *cfg)
 				return;
 			own = free_e;
 			memset(d->ledger, 0, sizeof(d->ledger));
-			d->phased = 0;          /* its beats are somewhere else, too */
+			d->phased = d->said = 0;        /* its beats are somewhere else, too */
 		}
 		d->stopped = 0;
 		d->bpm = own.bpm;
@@ -1038,7 +1133,7 @@ static void deck_second(struct deck *d, int number, const struct config *cfg)
 				deck_track(d, cfg);
 			state = d->locked ? "locked" : "listening";
 			/* In a breakdown the count goes on by itself. */
-			if (cfg->beats && d->locked && d->hold == 0)
+			if (cfg->beats && d->locked && d->hold == 0 && !d->tapped)
 				beat_follow(d, cfg);
 		}
 	}
@@ -1091,20 +1186,12 @@ void djmt1_beats_reset(struct djmt1_beats *b)
 	b->deck.tc_run = 0;
 	b->deck.conf = 0;
 	b->deck.hint = 0;
+	b->deck.tap_hint = 0;
 }
 
-void djmt1_beats_hint(struct djmt1_beats *b, double bpm)
+/* On what has been heard: deck_forget() would drop that. */
+static void start_again(struct deck *d)
 {
-	struct deck *d = &b->deck;
-
-	if (!(bpm > 0)) {
-		d->hint = 0;            /* the tempo held stays; the search is free again */
-		return;
-	}
-	d->hint = bpm < 30 ? 30 : bpm > 300 ? 300 : bpm;
-	if (d->locked && close_to(d->bpm, d->hint, HINT_SPAN))
-		return;
-	/* Start again, but on what has been heard: deck_forget() would drop that. */
 	d->locked = 0;
 	d->hold = 0;
 	d->shift_run = d->alt_run = d->alt_clear = 0;
@@ -1113,7 +1200,43 @@ void djmt1_beats_hint(struct djmt1_beats *b, double bpm)
 	d->cand[0] = d->cand[1] = d->cand[2] = 0;
 	d->phased = 0;
 	d->jump_run = 0;
+	d->stopped = 0;
 	d->conf = 0;
+}
+
+void djmt1_beats_hint(struct djmt1_beats *b, double bpm)
+{
+	struct deck *d = &b->deck;
+
+	d->tapped = d->tap_hint = 0;
+	if (!(bpm > 0)) {
+		d->hint = 0;            /* the tempo held stays; the search is free again */
+		return;
+	}
+	d->hint = bpm < 30 ? 30 : bpm > 300 ? 300 : bpm;
+	if (d->locked && close_to(d->bpm, d->hint, HINT_SPAN))
+		return;
+	start_again(d);
+}
+
+void djmt1_beats_tap(struct djmt1_beats *b, double bpm, double beat, int taps)
+{
+	struct deck *d = &b->deck;
+
+	if (!(bpm > 0) || taps < 3)
+		return;
+	djmt1_beats_hint(b, bpm);
+	start_again(d);
+	d->tap_period = 60.0 * FPS / d->hint;
+	d->tap_place = beat / (HOP * DECIM) + ONSET_LATE;
+	/* The slope of a line through so many points, each that far off it. */
+	d->tap_sure = TAP_TEMPO / d->tap_period / sqrt(taps * (taps * (double)taps - 1) / 12);
+	d->tapped = TAP_S;
+	d->tap_hint = TAP_HINT;
+	d->locked = d->phased = d->said = 1;
+	d->anchor = d->odf_from;
+	memset(d->ledger, 0, sizeof(d->ledger));
+	tap_fit(d);
 }
 
 void djmt1_beats_feed(struct djmt1_beats *b, const float *stereo, int frames)
@@ -1147,11 +1270,11 @@ void djmt1_beats_get(const struct djmt1_beats *b, struct djmt1_beats_state *s)
 
 #include "djmt1_key.c"
 
-static volatile sig_atomic_t start_again[2];
+static volatile sig_atomic_t begin_again[2];
 
 static void on_signal(int sig)
 {
-	start_again[sig == SIGUSR1 ? 0 : 1] = 1;
+	begin_again[sig == SIGUSR1 ? 0 : 1] = 1;
 }
 
 static void usage(FILE *f)
@@ -1252,8 +1375,8 @@ int main(int argc, char **argv)
 		int rc = poll(&pfd, 1, 1000);
 
 		for (i = 0; i < ndecks; i++) {
-			if (start_again[i]) {
-				start_again[i] = 0;
+			if (begin_again[i]) {
+				begin_again[i] = 0;
 				deck_forget(&deck[i]);
 				deck[i].tc_run = 0;
 				deck[i].conf = 0;

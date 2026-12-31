@@ -746,5 +746,122 @@ class Hint(unittest.TestCase):
         self.assertEqual(set(got[11:]), {None})
 
 
+TAPS = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include "djmt1_bpm.h"
+int main(int argc, char **argv)     /* AT BPM BEAT TAPS: at this second the DJ has tapped so */
+{
+	short s[2 * 480]; float f[2 * 480]; long n = 0, at = 0;
+	struct djmt1_beats *b = djmt1_beats_new();
+	struct djmt1_beats_state st;
+	if (argc > 1) at = (long)(atof(argv[1]) * 48000);
+	while (fread(s, 4, 480, stdin) == 480) {
+		int say = 0;
+		for (int i = 0; i < 960; i++) f[i] = s[i] / 32768.0f;
+		djmt1_beats_feed(b, f, 480); n += 480;
+		if (at > 0 && n >= at) {
+			djmt1_beats_tap(b, atof(argv[2]), atof(argv[3]) * 48000, atoi(argv[4]));
+			at = 0; say = 1;
+		}
+		djmt1_beats_get(b, &st);
+		if (say || n % 48000 == 0) printf("%.2f %d %.4f %.1f\n", n / 48000.0, st.locked, st.bpm, st.beat);
+	}
+	djmt1_beats_free(b); return 0;
+}
+"""
+
+
+@unittest.skipUnless(shutil.which(os.environ.get("CC", "cc")), "no C compiler")
+class Tapped(unittest.TestCase):
+    """djmt1_beats_tap(): the DJ taps along with the beat."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        src = os.path.join(cls.tmp.name, "taps.c")
+        with open(src, "w") as f:
+            f.write(TAPS)
+        cls.exe = os.path.join(cls.tmp.name, "taps")
+        subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-DDJMT1_BPM_LIBRARY", "-I", os.path.dirname(SOURCE), "-o", cls.exe, src, SOURCE, "-lm"],
+                       check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def tap(self, mono, at, bpm, beat, taps=4):
+        """{second: (bpm or None, the frame of a beat)}: from the tap on, which is the first."""
+        out = subprocess.run([self.exe] + [str(v) for v in (at, bpm, beat, taps)], input=s16(mono, mono),
+                             stdout=subprocess.PIPE, check=True).stdout.decode().split("\n")
+        rows = [l.split() for l in out if l]
+        return {float(r[0]): (float(r[2]) if r[1] == "1" else None, float(r[3])) for r in rows if float(r[0]) >= at}
+
+    def assert_beats(self, got, bpm, first_kick, tempo_tol, ms):
+        self.assertTrue(got)
+        for second, (tempo, beat) in got.items():
+            self.assertIsNotNone(tempo, "no tempo at %.2f s" % second)
+            self.assertLess(abs(tempo / bpm - 1), tempo_tol, "%.2f bpm at %.2f s" % (tempo, second))
+            off = (beat / RATE - first_kick) * bpm / 60
+            self.assertLess(abs(off - round(off)) * 60000 / bpm, ms, "the beat at %.2f s" % second)
+
+    def test_the_beat_is_there_at_the_last_tap(self):
+        # Four taps, the first after a second: 1.5% too fast, and 22 ms late.
+        kick = 0.4 * 60 / 124
+        got = self.tap(drums(124.0, 30, start_beat=0.4), 2.7, 125.9, kick + 4 * 60 / 124 + 0.022)
+        self.assert_beats(got, 124.0, kick, 0.006, 8)
+        self.assert_beats({s: v for s, v in got.items() if s > 6}, 124.0, kick, 0.001, 6)
+
+    def test_three_taps_are_enough(self):
+        kick = 0.4 * 60 / 97.3
+        got = self.tap(drums(97.3, 20, start_beat=0.4), 2.6, 94.0, kick + 2 * 60 / 97.3 - 0.03, 3)
+        self.assert_beats(got, 97.3, kick, 0.008, 10)
+
+    def test_it_stays_with_the_dj_where_the_music_is_ambiguous(self):
+        # By itself it reads this one as 128, four thirds of its tempo.
+        audio = breaks("four", 96.0, 40, three=0.8)
+        rng = random.Random(1)      # breaks() makes its hits with these numbers, and then this one
+        _burst(0.12, 0, 0.03, rng), _burst(0.04, 0, 0.008, rng)
+        start = rng.random() * 0.4
+        got = self.tap(audio, start + 2.7, 97.0, start + 2 * 60 / 96.0 + 0.01)
+        for second, (tempo, _) in got.items():
+            self.assertAlmostEqual(tempo, 96.0, delta=0.7, msg="at %.2f s" % second)
+
+    def test_the_beat_stays_where_the_dj_has_it(self):
+        # Between the kicks, where there is only a hat: by itself it goes to the kicks.
+        beat = 60 / 124
+        hat = 0.4 * beat + beat / 2
+        got = self.tap(drums(124.0, 30, start_beat=0.4), 2.7, 124.5, hat + 3 * beat + 0.015)
+        self.assert_beats(got, 124.0, hat, 0.02, 15)
+        self.assert_beats({s: v for s, v in got.items() if s > 6}, 124.0, hat, 0.001, 8)
+
+    def test_until_there_is_another_record(self):
+        beat = 60 / 124
+        first = drums(124.0, 16, start_beat=0.4)
+        silence = 7
+        got = self.tap(first + [0.0] * (silence * RATE) + drums(124.0, 22, start_beat=0.3), 2.7, 124.0,
+                       0.4 * beat + beat / 2 + 3 * beat)
+        later = {s: v for s, v in got.items() if s > 16 + silence + 10}
+        self.assert_beats(later, 124.0, 16 + silence + 0.3 * beat, 0.004, 8)
+
+    def test_outside_the_range(self):
+        kick = 0.4 * 60 / 174
+        got = self.tap(drums(174.0, 30, start_beat=0.4), 2.4, 171.5, kick + 3 * 60 / 174 + 0.01)
+        self.assert_beats(got, 174.0, kick, 0.008, 10)
+
+    def test_the_next_track_is_free_again(self):
+        first = drums(124.0, 16, start_beat=0.4)
+        audio = first + on_a_record([0.0] * (7 * RATE)) + drums(100.0, 22)
+        got = self.tap(audio, 2.7, 124.0, 0.4 * 60 / 124 + 4 * 60 / 124)
+        for second, (tempo, _) in got.items():
+            if second > 16 + 7 + 9:
+                self.assertAlmostEqual(tempo, 100.0, delta=0.3, msg="at %.2f s" % second)
+
+    def test_without_anything_to_go_by_it_is_as_tapped(self):
+        got = self.tap(noise(12, -45, crackle_per_s=6), 4.0, 120.0, 3.0, 8)
+        self.assertAlmostEqual(got[4.0][0], 120.0, delta=1.5)
+
+
 if __name__ == "__main__":
     unittest.main()
