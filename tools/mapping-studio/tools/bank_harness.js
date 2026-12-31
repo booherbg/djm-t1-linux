@@ -34,7 +34,9 @@ const leds = {};
 
 const key = (g, k) => g + "," + k;
 const TAKE = /^(take|wax_pad(_\w+)?|wax_parts_of|wax_can_take|wax_mixer_\w+|beats_downbeat_here|beat_count)$/;
-const missing = (g, k) => (!skinLoaded && g === SKIN) || (noTake && TAKE.test(k));
+// Mixxx starts with four samplers. The others are there once it has read the skin that asks for them.
+const LATE = /^\[Sampler[5-8]\]$/;
+const missing = (g, k) => (!skinLoaded && g === SKIN) || (lateSkin && !skinLoaded && LATE.test(g)) || (noTake && TAKE.test(k));
 // To read such a control or to connect to it is a line in Mixxx's log, each time. To write it is
 // not, but nobody hears it.
 const complaints = [];
@@ -152,14 +154,17 @@ if (noSkin) {
 }
 
 if (lateSkin) {
+    const waiting = DJMT1.followSamplers ? 4 : 3;     // the two banks, the pads' mode, the samplers
     check("skin not loaded yet: nothing published at init",
-        writes.every((w) => w[0] !== SKIN) && timers.length === 3);
+        writes.every((w) => w[0] !== SKIN) && timers.length === waiting);
     DJMT1.toggleBank(0, 127);
     check("skin not loaded yet: ACTIVE A still moves the pads to 5-8",
         (DJMT1.hotcuePress(0, 0, 127), lastActivated(A.group) === "hotcue_5_activate"));
     tick();
     check("a retry before the skin loads changes nothing",
-        writes.every((w) => w[0] !== SKIN) && timers.length === 3);
+        writes.every((w) => w[0] !== SKIN) && timers.length === waiting);
+    values["[Sampler6],track_loaded"] = 1;      // what was in it when Mixxx was closed
+    values["[Sampler7],wax_pad_lamp"] = 1;
     skinLoaded = true;
     tick();
     check("once the skin loads, the next retry publishes the bank each deck is on",
@@ -173,6 +178,26 @@ if (lateSkin) {
     engine.setValue(SKIN, "pad_mode", 2);
     check("... and the pad mode control, once the skin has it",
         DJMT1.secondMode === "looproll");
+    engine.setValue(SKIN, "pad_mode", 0);
+    if (DJMT1.wax) {
+        const light = (pad) => leds[B.samplerPads[pad]];
+        check("the samplers that Mixxx has not had before then have their lights too",
+            [1, 0].every((on) => [0, 1, 2, 3].every((pad) => {
+                engine.setValue(B.samplers[pad], "track_loaded", on);
+                return light(pad) === (on ? 0x7F : 0);
+            })));
+        engine.setValue("[Wax]", "throw", 1);
+        engine.setValue("[Wax]", "enabled", 1);
+        engine.setValue("[Wax]", "take", 1);
+        check("... and Mixxx's own, if it is the one that lights them",
+            [1, 0].every((on) => [0, 1, 2, 3].every((pad) => {
+                engine.setValue(B.samplers[pad], "wax_pad_lamp", on);
+                return light(pad) === (on ? 0x7F : 0);
+            })));
+        const asked = complaints.length;
+        for (let n = 0; n < 40; n++) { tick(); }
+        check("... and are not looked for any more", complaints.length === asked && timers.length === 0);
+    }
     console.log(checks + " checks passed (late skin)");
     process.exit(0);
 }
@@ -695,7 +720,7 @@ if (DJMT1.wax) {
     DJMT1.hotcuePress(0, 2, 127);
     writes.length = 0;
     press3(0);
-    check("... and a hot cue that is held across SELECT does not", writes.length === 0);
+    check("... and a hot cue that is held across SELECT does not: that ends itself", all() === G + "hotcue_3_activate0");
     DJMT1.hotcuePress(0, 2, 0);
     thru(1);
     set(S3, { track_loaded: 0, play: 0, wax_loop: 0 });
@@ -814,6 +839,56 @@ if (DJMT1.wax) {
     check("... thrown when it was not to be heard, a press on the button is to hear it", values[key(S3, "pregain")] === 1);
     thru(0);
     set(G, { track_loaded: 0, wax_loop_state: 0, wax_can_throw: 0 });
+}
+
+// Which of its four messages a button sends as it is let go of depends on SHIFT and SELECT at that
+// moment. Whichever it is, what the button was holding down ends, once.
+if (DJMT1.wax) {
+    const on = (g, all) => Object.keys(all).forEach((k) => engine.setValue(g, k, all[k]));
+    const s2 = A.samplers[1];
+    on(G, { track_loaded: 1, passthrough: 0, wax_throwing: 0, wax_can_throw: 0, wax_loop_state: 0 });
+    for (let n = 1; n <= 8; n++) { engine.setValue(G, "hotcue_" + n + "_status", 1); }
+    if (!noTake) { engine.setValue("[Wax]", "take", 0); }
+    on("[Wax]", { throw: 1, enabled: 1 });
+    on(s2, { track_loaded: 1, play: 0, wax_loop: 16, pregain: 1 });
+    DJMT1.bank[0] = 0;
+    DJMT1.rollSet[0] = 0;
+    const messages = {
+        "hot cue": ["hotcueA2", A.hotcues[1]],
+        "hot cue with SHIFT": ["hotcueA2Clear", A.hotcues[1] + 64],
+        "sampler": ["samplerA2", A.samplerPads[1]],
+        "sampler with SHIFT": ["samplerA2Eject", A.samplerPads[1] + 64],
+    };
+    const say = (what, v) => DJMT1[messages[what][0]](0, messages[what][1], v, 0x90);
+    const ends = (what, press, end, meanwhile) => {
+        for (const how of Object.keys(messages)) {
+            const mode = values[key(SKIN, "pad_mode")] || 0;
+            say(press, 127);
+            meanwhile();
+            writes.length = 0;
+            say(how, 0);
+            const said = writes.filter((w) => w[0] !== SKIN).map((w) => w.join("")).join();
+            say(how, 0);
+            check(what + " ends when its button is let go of as " + how + ", and once (" + said + ")",
+                said === end && writes.filter((w) => w[0] !== SKIN).length === end.split(",").length);
+            engine.setValue(SKIN, "pad_mode", mode);
+        }
+    };
+    const nothing = () => {};
+    for (const [mode, name] of [[0, "samplers"], [1, "cue loops"], [2, "loop rolls"]]) {
+        engine.setValue(SKIN, "pad_mode", mode);
+        ends("a hot cue that is held (SELECT leads to the " + name + ")", "hot cue", G + "hotcue_2_activate0", nothing);
+    }
+    ends("a loop roll", "sampler", G + "beatlooproll_0.25_activate0", nothing);
+    engine.setValue(SKIN, "pad_mode", 0);
+    DJMT1.samplerHoldA(0, A.samplerModeLed, 127);
+    check("ACTIVE is lit", DJMT1.samplerHold[0] === true);
+    ends("a loop that sounds while its button is held", "sampler", s2 + "play0," + s2 + "cue_gotoandstop1", nothing);
+    ends("... also if the buttons are for something else by then,", "sampler", s2 + "play0," + s2 + "cue_gotoandstop1",
+        () => engine.setValue(SKIN, "pad_mode", 1));
+    DJMT1.samplerHoldA(0, A.samplerModeLed, 127);
+    check("ACTIVE is off again", DJMT1.samplerHold[0] === false);
+    on(s2, { track_loaded: 0, wax_loop: 0 });
 }
 
 // An older Mixxx, whose pads cannot take from the record: all that is above went as ever, and its

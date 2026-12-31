@@ -252,6 +252,7 @@ def generate(profile, prefix):
         "    }",
         f"    {prefix}.followSecondMode();",
         *([f"    {prefix}.followTake();"] if take else []),
+        *([f"    {prefix}.followSamplers();"] if wax else []),
         "};",
         "",
         "// The control is the skin's, so it exists only under a skin that",
@@ -337,12 +338,14 @@ def generate(profile, prefix):
         '        engine.makeConnection(d.group, "hotcue_" + n + "_status",',
         f"            function () {{ {prefix}.paintBank(i); }});",
         "    }",
-        "    for (var s = 0; s < d.samplers.length; s++) {",
-        '        engine.makeConnection(d.samplers[s], "track_loaded",',
-        f"            function () {{ {prefix}.paintBank(i); }});",
-        '        engine.makeConnection(d.samplers[s], "play",',
-        f"            function () {{ {prefix}.paintBank(i); }});",
-        "    }",
+        *([] if wax else [
+            "    for (var s = 0; s < d.samplers.length; s++) {",
+            '        engine.makeConnection(d.samplers[s], "track_loaded",',
+            f"            function () {{ {prefix}.paintBank(i); }});",
+            '        engine.makeConnection(d.samplers[s], "play",',
+            f"            function () {{ {prefix}.paintBank(i); }});",
+            "    }",
+        ]),
         '    engine.makeConnection(d.group, "loop_enabled",',
         f"        function () {{ {prefix}.paintBank(i); }});",
         *([] if not profile.data.get("thru_wax") else [
@@ -357,11 +360,6 @@ def generate(profile, prefix):
             "    }",
             '    engine.makeConnection(d.group, "wax_throwing",',
             f"        function (n) {{ {prefix}.followThrow(i, n); }});",
-            "    d.samplers.forEach(function (s) {",
-            '        engine.makeConnection(s, "wax_loop", function (beats) {',
-            f"            {prefix}.followLoop(s, beats);",
-            "        });",
-            "    });",
         ]),
         f"    {prefix}.followBankControl(i);",
         "};",
@@ -426,7 +424,8 @@ def generate(profile, prefix):
         f"    {prefix}.paintSecondLayer(i);",
         "};",
         "",
-        *([] if not wax else _SLICES_JS.replace("@P@", prefix).split("\n")[1:]),
+        *([] if not wax else _lines_if(take, "@TAKE@", _SLICES_JS)
+          .replace("@P@", prefix).split("\n")[1:]),
         "// --- hot cue pads ----------------------------------------------",
         "",
         "// Press and release go to Mixxx as they happen, which is what makes",
@@ -437,12 +436,13 @@ def generate(profile, prefix):
         f"{prefix}.hotcuePress = function (i, pad, value) {{",
         f"    var d = {prefix}.BANKS[i];",
         "    if (value === 0) {",
-        *_let_go(profile, prefix, "        "),
-        f"        var held = {prefix}.hotcueHeld[i][pad];",
-        "        if (held) {",
-        f"            {prefix}.hotcueHeld[i][pad] = 0;",
-        '            engine.setValue(d.group, "hotcue_" + held + "_activate", 0);',
-        "        }",
+        *(_let_go(profile, prefix, "        ") if wax else [
+            f"        var held = {prefix}.hotcueHeld[i][pad];",
+            "        if (held) {",
+            f"            {prefix}.hotcueHeld[i][pad] = 0;",
+            '            engine.setValue(d.group, "hotcue_" + held + "_activate", 0);',
+            "        }",
+        ]),
         "        return;",
         "    }",
         *thru_guard(profile, prefix, "d.group", [
@@ -457,6 +457,16 @@ def generate(profile, prefix):
         '    engine.setValue(d.group, "hotcue_" + n + "_activate", 1);',
         "};",
         "",
+        *([] if not wax else [
+            f"{prefix}.hotcueRelease = function (i, pad) {{",
+            f"    var held = {prefix}.hotcueHeld[i][pad];",
+            "    if (held) {",
+            f"        {prefix}.hotcueHeld[i][pad] = 0;",
+            f'        engine.setValue({prefix}.BANKS[i].group, "hotcue_" + held + "_activate", 0);',
+            "    }",
+            "};",
+            "",
+        ]),
         f"{prefix}.hotcueClear = function (i, pad, value) {{",
         "    if (value === 0) {",
         *_let_go(profile, prefix, "        "),
@@ -591,14 +601,24 @@ def _layer(take, prefix, i, is_sampler):
 
 
 def _let_go(profile, prefix, indent, pad="pad"):
-    """The lines for a button's release: Mixxx is told of what the button has been holding down.
-    Which of its four messages the release is depends on SHIFT and SELECT at that moment, so all
-    of their handlers have these lines."""
-    return ([f"{indent}{prefix}.sliceRelease(i, {pad});"] if profile.data.get("thru_wax") else []) + (
-        [f"{indent}{prefix}.padRelease(i, {pad});"] if _takes(profile) else [])
+    """The line for a button's release, in the handlers of all of its four messages."""
+    return [f"{indent}{prefix}.letGo(i, {pad});"] if profile.data.get("thru_wax") else []
 
 
 _SLICES_JS = """
+// --- letting go ---------------------------------------------------
+//
+// Which of its four messages a button sends as it is let go of depends on SHIFT and SELECT at that
+// moment. So each of them leads here, and what the button has been holding down ends, whatever that
+// was. Nothing goes on with no finger on it.
+@P@.letGo = function (i, pad) {
+    @P@.sliceRelease(i, pad);
+@TAKE@    @P@.padRelease(i, pad);
+    @P@.samplerRelease(i, pad);
+    @P@.hotcueRelease(i, pad);
+    @P@.rollPress(i, pad, 0);
+};
+
 // --- the beats of a loop, out of turn ----------------------------
 //
 // While a loop of a record plays, the four hot cue buttons are its beats. What a press does with
@@ -610,8 +630,6 @@ _SLICES_JS = """
     engine.setValue(@P@.BANKS[i].group, "wax_slice_" + (pad + 1), 1);
 };
 
-// Which button the mixer says is let go of depends on SHIFT and SELECT at that moment, so
-// whichever it is comes here.
 @P@.sliceRelease = function (i, pad) {
     if (@P@.sliceHeld[i][pad]) {
         @P@.sliceHeld[i][pad] = false;
@@ -637,6 +655,46 @@ _WAX_SAMPLERS_JS = """
 
 @P@.samplerNumber = function (s) {
     return parseInt(s.replace(/^\\D+/, ""), 10);
+};
+
+// Mixxx starts with four samplers. The others are there once it has read the skin that asks for
+// them, which may be after the controllers have started. So they are looked for again for a while.
+@P@.connectSampler = function (i, pad) {
+    var s = @P@.BANKS[i].samplers[pad];
+    var paint = function () { @P@.paintBank(i); };
+    if (engine.makeConnection(s, "track_loaded", paint) === undefined) {
+        return false;
+    }
+    engine.makeConnection(s, "play", paint);
+    engine.makeConnection(s, "wax_loop", function (beats) { @P@.followLoop(s, beats); });
+@TAKE@    if (@P@.hasTake) {
+@TAKE@        engine.makeConnection(s, "wax_pad_lamp", function (on) { @P@.followLamp(i, pad, on); });
+@TAKE@    }
+    return true;
+};
+
+@P@.followSamplers = function () {
+    var missing = [];
+    @P@.BANKS.forEach(function (d, i) {
+        d.samplers.forEach(function (s, pad) { missing.push([i, pad]); });
+    });
+    var look = function () {
+        missing = missing.filter(function (m) { return !@P@.connectSampler(m[0], m[1]); });
+        return missing.length === 0;
+    };
+    if (look()) {
+        return;
+    }
+    var tries = 0;
+    var timer = engine.beginTimer(@P@.bankRetryMs, function () {
+        tries++;
+        if (look() || tries >= @P@.bankRetries) {
+            engine.stopTimer(timer);
+            for (var i = 0; i < @P@.BANKS.length; i++) {
+                @P@.paintSecondLayer(i);
+            }
+        }
+    });
 };
 
 @P@.isLoop = function (s) {
@@ -679,8 +737,7 @@ _WAX_SAMPLERS_JS = """
     }
 };
 
-// Which button the mixer says is let go of depends on SHIFT and SELECT at that moment. Only what
-// a press has started ends with it: not the loop that it has thrown, for one.
+// Only what a press has started ends with it: not the loop that it has thrown, for one.
 @P@.samplerRelease = function (i, pad) {
     if (@P@.samplerHeld[i][pad]) {
         @P@.samplerHeld[i][pad] = false;
@@ -862,13 +919,6 @@ _TAKE_JS = """\
     }
     engine.makeConnection("[Wax]", "throw", @P@.takeSwitched);
     engine.makeConnection("[Wax]", "enabled", @P@.takeSwitched);
-    @P@.BANKS.forEach(function (d, i) {
-        d.samplers.forEach(function (s, pad) {
-            engine.makeConnection(s, "wax_pad_lamp", function (on) {
-                @P@.followLamp(i, pad, on);
-            });
-        });
-    });
     @P@.takeSwitched();
 };
 
@@ -929,8 +979,8 @@ _TAKE_JS = """\
     engine.setValue(@P@.BANKS[i].samplers[pad], "wax_pad", 1);
 };
 
-// Whatever SHIFT, SELECT, ACTIVE and the switch say by now: the sampler that was told of the press
-// is told of the release.
+// Whatever ACTIVE and the switch say by now: the sampler that was told of the press is told of the
+// release.
 @P@.padRelease = function (i, pad) {
     if (@P@.padHeld[i][pad]) {
         @P@.padHeld[i][pad] = false;

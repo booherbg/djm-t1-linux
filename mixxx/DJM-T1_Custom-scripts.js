@@ -201,6 +201,7 @@ DJMT1.initBanks = function () {
     }
     DJMT1.followSecondMode();
     DJMT1.followTake();
+    DJMT1.followSamplers();
 };
 
 // The control is the skin's, so it exists only under a skin that
@@ -255,8 +256,7 @@ DJMT1.shutdownBanks = function () {
     for (var i = 0; i < DJMT1.BANKS.length; i++) {
         var d = DJMT1.BANKS[i];
         for (var p = 0; p < d.hotcues.length; p++) {
-            DJMT1.sliceRelease(i, p);
-            DJMT1.padRelease(i, p);
+            DJMT1.letGo(i, p);
             midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], 0);
         }
         for (var s = 0; s < d.samplerPads.length; s++) {
@@ -284,12 +284,6 @@ DJMT1.connectBank = function (i) {
         engine.makeConnection(d.group, "hotcue_" + n + "_status",
             function () { DJMT1.paintBank(i); });
     }
-    for (var s = 0; s < d.samplers.length; s++) {
-        engine.makeConnection(d.samplers[s], "track_loaded",
-            function () { DJMT1.paintBank(i); });
-        engine.makeConnection(d.samplers[s], "play",
-            function () { DJMT1.paintBank(i); });
-    }
     engine.makeConnection(d.group, "loop_enabled",
         function () { DJMT1.paintBank(i); });
     ["wax_can_count", "wax_can_slice"].forEach(function (k) {
@@ -303,11 +297,6 @@ DJMT1.connectBank = function (i) {
     }
     engine.makeConnection(d.group, "wax_throwing",
         function (n) { DJMT1.followThrow(i, n); });
-    d.samplers.forEach(function (s) {
-        engine.makeConnection(s, "wax_loop", function (beats) {
-            DJMT1.followLoop(s, beats);
-        });
-    });
     DJMT1.followBankControl(i);
 };
 
@@ -367,6 +356,19 @@ DJMT1.paintBank = function (i) {
     DJMT1.paintSecondLayer(i);
 };
 
+// --- letting go ---------------------------------------------------
+//
+// Which of its four messages a button sends as it is let go of depends on SHIFT and SELECT at that
+// moment. So each of them leads here, and what the button has been holding down ends, whatever that
+// was. Nothing goes on with no finger on it.
+DJMT1.letGo = function (i, pad) {
+    DJMT1.sliceRelease(i, pad);
+    DJMT1.padRelease(i, pad);
+    DJMT1.samplerRelease(i, pad);
+    DJMT1.hotcueRelease(i, pad);
+    DJMT1.rollPress(i, pad, 0);
+};
+
 // --- the beats of a loop, out of turn ----------------------------
 //
 // While a loop of a record plays, the four hot cue buttons are its beats. What a press does with
@@ -378,8 +380,6 @@ DJMT1.slicePress = function (i, pad) {
     engine.setValue(DJMT1.BANKS[i].group, "wax_slice_" + (pad + 1), 1);
 };
 
-// Which button the mixer says is let go of depends on SHIFT and SELECT at that moment, so
-// whichever it is comes here.
 DJMT1.sliceRelease = function (i, pad) {
     if (DJMT1.sliceHeld[i][pad]) {
         DJMT1.sliceHeld[i][pad] = false;
@@ -397,13 +397,7 @@ DJMT1.sliceRelease = function (i, pad) {
 DJMT1.hotcuePress = function (i, pad, value) {
     var d = DJMT1.BANKS[i];
     if (value === 0) {
-        DJMT1.sliceRelease(i, pad);
-        DJMT1.padRelease(i, pad);
-        var held = DJMT1.hotcueHeld[i][pad];
-        if (held) {
-            DJMT1.hotcueHeld[i][pad] = 0;
-            engine.setValue(d.group, "hotcue_" + held + "_activate", 0);
-        }
+        DJMT1.letGo(i, pad);
         return;
     }
     if (DJMT1.onThru(d.group)) {
@@ -420,10 +414,17 @@ DJMT1.hotcuePress = function (i, pad, value) {
     engine.setValue(d.group, "hotcue_" + n + "_activate", 1);
 };
 
+DJMT1.hotcueRelease = function (i, pad) {
+    var held = DJMT1.hotcueHeld[i][pad];
+    if (held) {
+        DJMT1.hotcueHeld[i][pad] = 0;
+        engine.setValue(DJMT1.BANKS[i].group, "hotcue_" + held + "_activate", 0);
+    }
+};
+
 DJMT1.hotcueClear = function (i, pad, value) {
     if (value === 0) {
-        DJMT1.sliceRelease(i, pad);
-        DJMT1.padRelease(i, pad);
+        DJMT1.letGo(i, pad);
         return;
     }
     var d = DJMT1.BANKS[i];
@@ -496,6 +497,46 @@ DJMT1.samplerNumber = function (s) {
     return parseInt(s.replace(/^\D+/, ""), 10);
 };
 
+// Mixxx starts with four samplers. The others are there once it has read the skin that asks for
+// them, which may be after the controllers have started. So they are looked for again for a while.
+DJMT1.connectSampler = function (i, pad) {
+    var s = DJMT1.BANKS[i].samplers[pad];
+    var paint = function () { DJMT1.paintBank(i); };
+    if (engine.makeConnection(s, "track_loaded", paint) === undefined) {
+        return false;
+    }
+    engine.makeConnection(s, "play", paint);
+    engine.makeConnection(s, "wax_loop", function (beats) { DJMT1.followLoop(s, beats); });
+    if (DJMT1.hasTake) {
+        engine.makeConnection(s, "wax_pad_lamp", function (on) { DJMT1.followLamp(i, pad, on); });
+    }
+    return true;
+};
+
+DJMT1.followSamplers = function () {
+    var missing = [];
+    DJMT1.BANKS.forEach(function (d, i) {
+        d.samplers.forEach(function (s, pad) { missing.push([i, pad]); });
+    });
+    var look = function () {
+        missing = missing.filter(function (m) { return !DJMT1.connectSampler(m[0], m[1]); });
+        return missing.length === 0;
+    };
+    if (look()) {
+        return;
+    }
+    var tries = 0;
+    var timer = engine.beginTimer(DJMT1.bankRetryMs, function () {
+        tries++;
+        if (look() || tries >= DJMT1.bankRetries) {
+            engine.stopTimer(timer);
+            for (var i = 0; i < DJMT1.BANKS.length; i++) {
+                DJMT1.paintSecondLayer(i);
+            }
+        }
+    });
+};
+
 DJMT1.isLoop = function (s) {
     return engine.getValue(s, "wax_loop") > 0;
 };
@@ -536,8 +577,7 @@ DJMT1.samplerPlay = function (i, pad, value) {
     }
 };
 
-// Which button the mixer says is let go of depends on SHIFT and SELECT at that moment. Only what
-// a press has started ends with it: not the loop that it has thrown, for one.
+// Only what a press has started ends with it: not the loop that it has thrown, for one.
 DJMT1.samplerRelease = function (i, pad) {
     if (DJMT1.samplerHeld[i][pad]) {
         DJMT1.samplerHeld[i][pad] = false;
@@ -716,13 +756,6 @@ DJMT1.followTake = function () {
     }
     engine.makeConnection("[Wax]", "throw", DJMT1.takeSwitched);
     engine.makeConnection("[Wax]", "enabled", DJMT1.takeSwitched);
-    DJMT1.BANKS.forEach(function (d, i) {
-        d.samplers.forEach(function (s, pad) {
-            engine.makeConnection(s, "wax_pad_lamp", function (on) {
-                DJMT1.followLamp(i, pad, on);
-            });
-        });
-    });
     DJMT1.takeSwitched();
 };
 
@@ -783,8 +816,8 @@ DJMT1.padPress = function (i, pad) {
     engine.setValue(DJMT1.BANKS[i].samplers[pad], "wax_pad", 1);
 };
 
-// Whatever SHIFT, SELECT, ACTIVE and the switch say by now: the sampler that was told of the press
-// is told of the release.
+// Whatever ACTIVE and the switch say by now: the sampler that was told of the press is told of the
+// release.
 DJMT1.padRelease = function (i, pad) {
     if (DJMT1.padHeld[i][pad]) {
         DJMT1.padHeld[i][pad] = false;
@@ -958,8 +991,7 @@ DJMT1.rollPress = function (i, pad, value) {
 
 DJMT1.samplerPress = function (i, pad, value) {
     if (value === 0) {
-        DJMT1.sliceRelease(i, pad);
-        DJMT1.padRelease(i, pad);
+        DJMT1.letGo(i, pad);
     }
     if (DJMT1.secondMode === "cueloop") {
         DJMT1.cueLoopPress(i, pad, value);
@@ -973,8 +1005,7 @@ DJMT1.samplerPress = function (i, pad, value) {
 // SHIFT + button.
 DJMT1.samplerEject = function (i, pad, value) {
     if (value === 0) {
-        DJMT1.sliceRelease(i, pad);
-        DJMT1.padRelease(i, pad);
+        DJMT1.letGo(i, pad);
     }
     if (DJMT1.secondMode === "cueloop") {
         DJMT1.hotcueClear(i, pad, value);

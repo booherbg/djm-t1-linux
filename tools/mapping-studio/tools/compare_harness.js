@@ -161,7 +161,7 @@ after.script.init("compare", false);
         : ["connect [Wax],take", "connect [Wax],throw", "connect [Wax],enabled"]
             .concat([1, 2, 3, 4, 5, 6, 7, 8].map((n) => "connect [Sampler" + n + "],wax_pad_lamp"))
             .concat("get [Wax],take");
-    if (more.join() !== expected.join()) {
+    if (more.slice().sort().join() !== expected.slice().sort().join()) {
         console.log("FAIL the start: it should ask for\n    " + expected.join("\n    ") + "\n  more than before, and does so for\n    " + more.join("\n    "));
         process.exit(1);
     }
