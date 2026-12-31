@@ -194,10 +194,12 @@ DJMT1.initBanks = function () {
         DJMT1.mixer[i] = [1, 1];
         DJMT1.samplerHeld[i] = [];
         DJMT1.sliceHeld[i] = [];
+        DJMT1.padHeld[i] = [];
         DJMT1.connectBank(i);
         DJMT1.paintBank(i);
     }
     DJMT1.followSecondMode();
+    DJMT1.followTake();
 };
 
 // The control is the skin's, so it exists only under a skin that
@@ -253,6 +255,7 @@ DJMT1.shutdownBanks = function () {
         var d = DJMT1.BANKS[i];
         for (var p = 0; p < d.hotcues.length; p++) {
             DJMT1.sliceRelease(i, p);
+            DJMT1.padRelease(i, p);
             midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], 0);
         }
         for (var s = 0; s < d.samplerPads.length; s++) {
@@ -394,6 +397,7 @@ DJMT1.hotcuePress = function (i, pad, value) {
     var d = DJMT1.BANKS[i];
     if (value === 0) {
         DJMT1.sliceRelease(i, pad);
+        DJMT1.padRelease(i, pad);
         var held = DJMT1.hotcueHeld[i][pad];
         if (held) {
             DJMT1.hotcueHeld[i][pad] = 0;
@@ -418,6 +422,7 @@ DJMT1.hotcuePress = function (i, pad, value) {
 DJMT1.hotcueClear = function (i, pad, value) {
     if (value === 0) {
         DJMT1.sliceRelease(i, pad);
+        DJMT1.padRelease(i, pad);
         return;
     }
     var d = DJMT1.BANKS[i];
@@ -511,6 +516,9 @@ DJMT1.samplerPlay = function (i, pad, value) {
     }
     if (value === 0) {
         DJMT1.samplerRelease(i, pad);
+    } else if (DJMT1.takes() && !(DJMT1.samplerHold[i] && engine.getValue(s, "track_loaded") > 0)) {
+        // With ACTIVE lit a full one sounds for as long as it is held, as below.
+        DJMT1.padPress(i, pad);
     } else if (DJMT1.isComing(i, s)) {
         return;
     } else if (!(engine.getValue(s, "track_loaded") > 0)) {
@@ -558,6 +566,11 @@ DJMT1.samplerEjectSlot = function (i, pad, value) {
         DJMT1.samplerRelease(i, pad);
         return;
     }
+    if (DJMT1.takes()) {
+        engine.setValue(s, "wax_pad_clear", 1);
+        engine.setValue(s, "wax_pad_clear", 0);
+        return;
+    }
     if (DJMT1.isComing(i, s)) {
         return;     // Mixxx would load what was in it before
     }
@@ -594,6 +607,9 @@ DJMT1.samplerToggleRepeat = function (i, value) {
 DJMT1.followThrow = function (i, n) {
     if (DJMT1.blinkTimer[i]) {
         engine.stopTimer(DJMT1.blinkTimer[i]);
+    }
+    if (DJMT1.takes()) {
+        n = 0;      // Mixxx does the blinking
     }
     DJMT1.blinkTimer[i] = n > 0 ? engine.beginTimer(DJMT1.blinkMs, function () {
         DJMT1.blinkOn[i] = !DJMT1.blinkOn[i];
@@ -662,10 +678,88 @@ DJMT1.mixerMoved = function (i, control, value) {
     DJMT1.mixer[i][which] = which === 1 ? up * up
         : value > 64 ? Math.pow(10, 9 / 20 * (value - 64) / 63)     // TRIM: up to 9 dB
         : Math.pow(value / 64, 2);
+    if (DJMT1.hasTake) {
+        // Whether pads take or not: the mixer says where they are only as they are moved.
+        engine.setValue(DJMT1.BANKS[i].group, which === 1 ? "wax_mixer_fader" : "wax_mixer_trim",
+            DJMT1.mixer[i][which]);
+    }
 };
 
 DJMT1.mixerLevel = function (i) {
     return DJMT1.mixer[i][0] * DJMT1.mixer[i][1];
+};
+
+// -- buttons that take from the record --
+
+// With "pads take" on (the options page) an empty button takes 4, 8 or 16 beats of the record from
+// the nearest 1, unheard, and a full one starts on the next 1 and stops at the end of the bar
+// (docs/live-loop.md of the appliance). Mixxx does all of it, so that a touch on the screen is the
+// same as a press: it is only told that a button is pressed, and that it is let go of, and it says
+// what the light shows. Switched off, or in a Mixxx that does not have it, the buttons do what is
+// said above.
+DJMT1.hasTake = false;    // whether this Mixxx has it
+DJMT1.isTaking = false;   // whether it is switched on
+DJMT1.padHeld = [];       // per deck: the buttons that Mixxx has been told are down
+
+DJMT1.takes = function () {
+    return DJMT1.isTaking;
+};
+
+// Asked once, as the mapping starts: a Mixxx that does not have it writes a line into its log each
+// time it is asked.
+DJMT1.followTake = function () {
+    DJMT1.hasTake = engine.makeConnection("[Wax]", "take", DJMT1.takeSwitched) !== undefined;
+    if (!DJMT1.hasTake) {
+        return;
+    }
+    engine.makeConnection("[Wax]", "throw", DJMT1.takeSwitched);
+    engine.makeConnection("[Wax]", "enabled", DJMT1.takeSwitched);
+    DJMT1.BANKS.forEach(function (d, i) {
+        d.samplers.forEach(function (s, pad) {
+            engine.makeConnection(s, "wax_pad_lamp", function (on) {
+                DJMT1.followLamp(i, pad, on);
+            });
+        });
+    });
+    DJMT1.takeSwitched();
+};
+
+// What a button takes gets into its sampler the way a loop is thrown there, so that has to be on too.
+DJMT1.takeSwitched = function () {
+    var on = ["take", "throw", "enabled"].every(function (k) {
+        return engine.getValue("[Wax]", k) > 0;
+    });
+    if (on === DJMT1.isTaking) {
+        return;
+    }
+    DJMT1.isTaking = on;
+    // From now on the lights are Mixxx's, or the mapping's again.
+    for (var i = 0; i < DJMT1.BANKS.length; i++) {
+        DJMT1.followThrow(i, engine.getValue(DJMT1.BANKS[i].group, "wax_throwing"));
+    }
+};
+
+DJMT1.followLamp = function (i, pad, on) {
+    if (DJMT1.takes() && DJMT1.secondMode === "sampler") {
+        var d = DJMT1.BANKS[i];
+        midi.sendShortMsg(0x90 | d.channel, d.samplerPads[pad], on > 0 ? 0x7F : 0x00);
+    }
+};
+
+DJMT1.padPress = function (i, pad) {
+    // Should its last release have got lost, Mixxx would take it to be down still.
+    DJMT1.padRelease(i, pad);
+    DJMT1.padHeld[i][pad] = true;
+    engine.setValue(DJMT1.BANKS[i].samplers[pad], "wax_pad", 1);
+};
+
+// Whatever SHIFT, SELECT, ACTIVE and the switch say by now: the sampler that was told of the press
+// is told of the release.
+DJMT1.padRelease = function (i, pad) {
+    if (DJMT1.padHeld[i][pad]) {
+        DJMT1.padHeld[i][pad] = false;
+        engine.setValue(DJMT1.BANKS[i].samplers[pad], "wax_pad", 0);
+    }
 };
 
 
@@ -759,6 +853,8 @@ DJMT1.paintSecondLayer = function (i) {
             lit = engine.getValue(d.group, "hotcue_" + (base + p + 1) + "_status") > 0;
         } else if (mode === "looproll") {
             lit = !!DJMT1.rollHeld[i][p];
+        } else if (DJMT1.takes()) {
+            lit = p < d.samplers.length && engine.getValue(d.samplers[p], "wax_pad_lamp") > 0;
         } else {
             // Lit when it holds something; there is no brighter level, so
             // playing and loaded look the same.
@@ -833,6 +929,7 @@ DJMT1.rollPress = function (i, pad, value) {
 DJMT1.samplerPress = function (i, pad, value) {
     if (value === 0) {
         DJMT1.sliceRelease(i, pad);
+        DJMT1.padRelease(i, pad);
     }
     if (DJMT1.secondMode === "cueloop") {
         DJMT1.cueLoopPress(i, pad, value);
@@ -847,6 +944,7 @@ DJMT1.samplerPress = function (i, pad, value) {
 DJMT1.samplerEject = function (i, pad, value) {
     if (value === 0) {
         DJMT1.sliceRelease(i, pad);
+        DJMT1.padRelease(i, pad);
     }
     if (DJMT1.secondMode === "cueloop") {
         DJMT1.hotcueClear(i, pad, value);

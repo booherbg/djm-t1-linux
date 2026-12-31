@@ -11,6 +11,7 @@ SPDX-License-Identifier: MIT
 import json
 import os
 import sys
+import textwrap
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -81,7 +82,8 @@ def main(path):
                 "The panel was designed around TRAKTOR, and a few of its",
                 "functions have no Mixxx counterpart. Each one below is a",
                 "deliberate substitution, not an oversight.", ""]
-        out += [f"- {d}" for d in dev]
+        # What follows a line break, a table for one, is still the same point.
+        out += ["- " + textwrap.indent(d, "  ")[2:] for d in dev]
         out.append("")
 
     startup = p.data.get("startup") or []

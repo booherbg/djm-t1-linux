@@ -77,6 +77,22 @@ def _second_mode(profile):
 SECOND_MODES = ("sampler", "cueloop", "looproll")
 
 
+def _takes(profile):
+    """The profile's optional `banks.take`: sampler buttons that take from the record.
+
+    For a Mixxx that can do that (with `thru_wax`). While its switch for it, [Wax],take, is on
+    they only tell it that they are pressed; off, or in any other Mixxx, they do what they do
+    without this option."""
+    return bool(profile.data.get("thru_wax")
+                and (profile.data.get("banks") or {}).get("take"))
+
+
+def _lines_if(wanted, mark, js):
+    """JS with the lines that begin with MARK, less the mark itself; without them unless WANTED."""
+    return "\n".join(line.removeprefix(mark) for line in js.split("\n")
+                     if wanted or not line.startswith(mark))
+
+
 def _second_mode_table(profile, prefix):
     spec = _second_mode(profile)
     if spec is None:
@@ -175,9 +191,7 @@ def generate(profile, prefix):
            ""]
 
     wax = bool(profile.data.get("thru_wax"))
-
-    def slice_release(indent):
-        return [f"{indent}{prefix}.sliceRelease(i, pad);"] if wax else []
+    take = _takes(profile)
 
     # The table the handlers read. Keeping it as data rather than baking the
     # numbers into each function means a re-export is a one-line diff.
@@ -231,10 +245,12 @@ def generate(profile, prefix):
             f"        {prefix}.samplerHeld[i] = [];",
             f"        {prefix}.sliceHeld[i] = [];",
         ]),
+        *([f"        {prefix}.padHeld[i] = [];"] if take else []),
         f"        {prefix}.connectBank(i);",
         f"        {prefix}.paintBank(i);",
         "    }",
         f"    {prefix}.followSecondMode();",
+        *([f"    {prefix}.followTake();"] if take else []),
         "};",
         "",
         "// The control is the skin's, so it exists only under a skin that",
@@ -290,7 +306,7 @@ def generate(profile, prefix):
         f"        var d = {prefix}.BANKS[i];",
         "        for (var p = 0; p < d.hotcues.length; p++) {",
         # A pad that is held now would stay held in Mixxx.
-        *([f"            {prefix}.sliceRelease(i, p);"] if wax else []),
+        *_let_go(profile, prefix, "            ", "p"),
         "            midi.sendShortMsg(0x90 | d.channel, d.hotcues[p], 0);",
         "        }",
         "        for (var s = 0; s < d.samplerPads.length; s++) {",
@@ -420,7 +436,7 @@ def generate(profile, prefix):
         f"{prefix}.hotcuePress = function (i, pad, value) {{",
         f"    var d = {prefix}.BANKS[i];",
         "    if (value === 0) {",
-        *slice_release("        "),
+        *_let_go(profile, prefix, "        "),
         f"        var held = {prefix}.hotcueHeld[i][pad];",
         "        if (held) {",
         f"            {prefix}.hotcueHeld[i][pad] = 0;",
@@ -442,7 +458,7 @@ def generate(profile, prefix):
         "",
         f"{prefix}.hotcueClear = function (i, pad, value) {{",
         "    if (value === 0) {",
-        *slice_release("        "),
+        *_let_go(profile, prefix, "        "),
         "        return;",
         "    }",
         f"    var d = {prefix}.BANKS[i];",
@@ -500,7 +516,8 @@ def generate(profile, prefix):
     ]
 
     if wax:
-        out += _WAX_SAMPLERS_JS.replace("@P@", prefix).split("\n")[1:]
+        out += (_lines_if(take, "@TAKE@", _WAX_SAMPLERS_JS + (_TAKE_JS if take else ""))
+                .replace("@P@", prefix).split("\n")[1:])
 
     out += _second_mode_js(profile, prefix)
 
@@ -553,6 +570,14 @@ def generate(profile, prefix):
             "",
         ]
     return out
+
+
+def _let_go(profile, prefix, indent, pad="pad"):
+    """The lines for a button's release: Mixxx is told of what the button has been holding down.
+    Which of its four messages the release is depends on SHIFT and SELECT at that moment, so all
+    of their handlers have these lines."""
+    return ([f"{indent}{prefix}.sliceRelease(i, {pad});"] if profile.data.get("thru_wax") else []) + (
+        [f"{indent}{prefix}.padRelease(i, {pad});"] if _takes(profile) else [])
 
 
 _SLICES_JS = """
@@ -617,6 +642,9 @@ _WAX_SAMPLERS_JS = """
     }
     if (value === 0) {
         @P@.samplerRelease(i, pad);
+@TAKE@    } else if (@P@.takes() && !(@P@.samplerHold[i] && engine.getValue(s, "track_loaded") > 0)) {
+@TAKE@        // With ACTIVE lit a full one sounds for as long as it is held, as below.
+@TAKE@        @P@.padPress(i, pad);
     } else if (@P@.isComing(i, s)) {
         return;
     } else if (!(engine.getValue(s, "track_loaded") > 0)) {
@@ -664,6 +692,11 @@ _WAX_SAMPLERS_JS = """
         @P@.samplerRelease(i, pad);
         return;
     }
+@TAKE@    if (@P@.takes()) {
+@TAKE@        engine.setValue(s, "wax_pad_clear", 1);
+@TAKE@        engine.setValue(s, "wax_pad_clear", 0);
+@TAKE@        return;
+@TAKE@    }
     if (@P@.isComing(i, s)) {
         return;     // Mixxx would load what was in it before
     }
@@ -701,6 +734,9 @@ _WAX_SAMPLERS_JS = """
     if (@P@.blinkTimer[i]) {
         engine.stopTimer(@P@.blinkTimer[i]);
     }
+@TAKE@    if (@P@.takes()) {
+@TAKE@        n = 0;      // Mixxx does the blinking
+@TAKE@    }
     @P@.blinkTimer[i] = n > 0 ? engine.beginTimer(@P@.blinkMs, function () {
         @P@.blinkOn[i] = !@P@.blinkOn[i];
         @P@.paintSecondLayer(i);
@@ -768,10 +804,91 @@ _WAX_SAMPLERS_JS = """
     @P@.mixer[i][which] = which === 1 ? up * up
         : value > 64 ? Math.pow(10, 9 / 20 * (value - 64) / 63)     // TRIM: up to 9 dB
         : Math.pow(value / 64, 2);
+@TAKE@    if (@P@.hasTake) {
+@TAKE@        // Whether pads take or not: the mixer says where they are only as they are moved.
+@TAKE@        engine.setValue(@P@.BANKS[i].group, which === 1 ? "wax_mixer_fader" : "wax_mixer_trim",
+@TAKE@            @P@.mixer[i][which]);
+@TAKE@    }
 };
 
 @P@.mixerLevel = function (i) {
     return @P@.mixer[i][0] * @P@.mixer[i][1];
+};
+
+"""
+
+_TAKE_JS = """\
+// -- buttons that take from the record --
+
+// With "pads take" on (the options page) an empty button takes 4, 8 or 16 beats of the record from
+// the nearest 1, unheard, and a full one starts on the next 1 and stops at the end of the bar
+// (docs/live-loop.md of the appliance). Mixxx does all of it, so that a touch on the screen is the
+// same as a press: it is only told that a button is pressed, and that it is let go of, and it says
+// what the light shows. Switched off, or in a Mixxx that does not have it, the buttons do what is
+// said above.
+@P@.hasTake = false;    // whether this Mixxx has it
+@P@.isTaking = false;   // whether it is switched on
+@P@.padHeld = [];       // per deck: the buttons that Mixxx has been told are down
+
+@P@.takes = function () {
+    return @P@.isTaking;
+};
+
+// Asked once, as the mapping starts: a Mixxx that does not have it writes a line into its log each
+// time it is asked.
+@P@.followTake = function () {
+    @P@.hasTake = engine.makeConnection("[Wax]", "take", @P@.takeSwitched) !== undefined;
+    if (!@P@.hasTake) {
+        return;
+    }
+    engine.makeConnection("[Wax]", "throw", @P@.takeSwitched);
+    engine.makeConnection("[Wax]", "enabled", @P@.takeSwitched);
+    @P@.BANKS.forEach(function (d, i) {
+        d.samplers.forEach(function (s, pad) {
+            engine.makeConnection(s, "wax_pad_lamp", function (on) {
+                @P@.followLamp(i, pad, on);
+            });
+        });
+    });
+    @P@.takeSwitched();
+};
+
+// What a button takes gets into its sampler the way a loop is thrown there, so that has to be on too.
+@P@.takeSwitched = function () {
+    var on = ["take", "throw", "enabled"].every(function (k) {
+        return engine.getValue("[Wax]", k) > 0;
+    });
+    if (on === @P@.isTaking) {
+        return;
+    }
+    @P@.isTaking = on;
+    // From now on the lights are Mixxx's, or the mapping's again.
+    for (var i = 0; i < @P@.BANKS.length; i++) {
+        @P@.followThrow(i, engine.getValue(@P@.BANKS[i].group, "wax_throwing"));
+    }
+};
+
+@P@.followLamp = function (i, pad, on) {
+    if (@P@.takes() && @P@.secondMode === "sampler") {
+        var d = @P@.BANKS[i];
+        midi.sendShortMsg(0x90 | d.channel, d.samplerPads[pad], on > 0 ? 0x7F : 0x00);
+    }
+};
+
+@P@.padPress = function (i, pad) {
+    // Should its last release have got lost, Mixxx would take it to be down still.
+    @P@.padRelease(i, pad);
+    @P@.padHeld[i][pad] = true;
+    engine.setValue(@P@.BANKS[i].samplers[pad], "wax_pad", 1);
+};
+
+// Whatever SHIFT, SELECT, ACTIVE and the switch say by now: the sampler that was told of the press
+// is told of the release.
+@P@.padRelease = function (i, pad) {
+    if (@P@.padHeld[i][pad]) {
+        @P@.padHeld[i][pad] = false;
+        engine.setValue(@P@.BANKS[i].samplers[pad], "wax_pad", 0);
+    }
 };
 
 """
@@ -866,6 +983,8 @@ _SECOND_MODE_JS = """
             lit = engine.getValue(d.group, "hotcue_" + (base + p + 1) + "_status") > 0;
         } else if (mode === "looproll") {
             lit = !!@P@.rollHeld[i][p];
+@TAKE@        } else if (@P@.takes()) {
+@TAKE@            lit = p < d.samplers.length && engine.getValue(d.samplers[p], "wax_pad_lamp") > 0;
         } else {
             // Lit when it holds something; there is no brighter level, so
             // playing and loaded look the same.
@@ -993,12 +1112,10 @@ def _second_mode_js(profile, prefix):
     volume = """, but for SHIFT + AUTO
 // LOOP while the buttons are the samplers': that is how loud those are""" if (
         profile.data.get("thru_wax")) else ""
-    release = """\
-    if (value === 0) {
-        @P@.sliceRelease(i, pad);
-    }
-""" if profile.data.get("thru_wax") else ""
-    return (_SECOND_MODE_JS.replace("@THRU@\n", guard).replace("@BLINK@\n", blink)
+    held = "".join(line + "\n" for line in _let_go(profile, prefix, "        "))
+    release = f"    if (value === 0) {{\n{held}    }}\n" if held else ""
+    return (_lines_if(_takes(profile), "@TAKE@", _SECOND_MODE_JS)
+            .replace("@THRU@\n", guard).replace("@BLINK@\n", blink)
             .replace("@RELEASE@\n", release)
             .replace("@VOLUME@", volume)
             .replace("@P@", prefix).split("\n")[1:])

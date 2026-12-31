@@ -2,7 +2,8 @@
 // engine and checks that the bank is published to, and follows, the skin's
 // bank control (banks.py, `bank_control`).
 //
-//   node tools/bank_harness.js path/to/Mapping-scripts.js [--no-skin | --late-skin] [--keep-going]
+//   node tools/bank_harness.js path/to/Mapping-scripts.js [--no-skin | --late-skin | --no-take]
+//       [--keep-going]
 //
 // The mock keeps control values, fires connections when a value changes, runs
 // repeating timers one round per tick(), and records every write and every
@@ -10,7 +11,8 @@
 // under a skin that does not declare them: getValue reads 0 and
 // makeConnection returns undefined, as Mixxx does. With --late-skin they
 // appear only after the mapping has started, as in a QOpenGL build of Mixxx,
-// where the skin loads once the window is on screen.
+// where the skin loads once the window is on screen. With --no-take it is a Mixxx whose sampler
+// buttons do not take from the record: [Wax],take and what goes with it do not exist.
 //
 // Prints one line per check and exits non-zero on the first failure, or with --keep-going at the
 // end.
@@ -21,6 +23,7 @@ const fs = require("fs");
 const path = process.argv[2];
 const noSkin = process.argv.includes("--no-skin");
 const lateSkin = process.argv.includes("--late-skin");
+const noTake = process.argv.includes("--no-take");
 const SKIN = "[TerminalWide]";
 let skinLoaded = !noSkin && !lateSkin;
 
@@ -30,7 +33,12 @@ const connections = [];
 const leds = {};
 
 const key = (g, k) => g + "," + k;
-const missing = (g) => !skinLoaded && g === SKIN;
+const TAKE = /^(take|wax_pad(_\w+)?|wax_can_take|wax_mixer_\w+)$/;
+const missing = (g, k) => (!skinLoaded && g === SKIN) || (noTake && TAKE.test(k));
+// To read such a control or to connect to it is a line in Mixxx's log, each time. To write it is
+// not, but nobody hears it.
+const complaints = [];
+const unheard = [];
 let timers = [];
 let nextTimer = 1;
 function tick() {
@@ -43,11 +51,16 @@ function tick() {
 }
 const engine = {
     getValue(g, k) {
-        return missing(g) ? 0 : values[key(g, k)] || 0;
+        if (missing(g, k)) {
+            complaints.push(key(g, k));
+            return 0;
+        }
+        return values[key(g, k)] || 0;
     },
     setValue(g, k, v) {
         writes.push([g, k, v]);
-        if (missing(g)) {
+        if (missing(g, k)) {
+            unheard.push(key(g, k));
             return;
         }
         const changed = (values[key(g, k)] || 0) !== v;
@@ -64,7 +77,8 @@ const engine = {
     },
     setParameter(g, k, p) { engine.setValue(g, k, p <= 0.5 ? 2 * p : 1 + 6 * (p - 0.5)); },
     makeConnection(g, k, fn) {
-        if (missing(g)) {
+        if (missing(g, k)) {
+            complaints.push(key(g, k));
             return undefined;
         }
         connections.push({ g, k, fn });
@@ -86,8 +100,9 @@ const midi = {
 const console_ = { log() {}, warn() {} };
 
 const src = fs.readFileSync(path, "utf8");
-const DJMT1 = new Function("engine", "midi", "console", src + "\nreturn DJMT1;")(
+const load = () => new Function("engine", "midi", "console", src + "\nreturn DJMT1;")(
     engine, midi, console_);
+const DJMT1 = load();
 
 let checks = 0;
 const keepGoing = process.argv.includes("--keep-going");
@@ -801,4 +816,285 @@ if (DJMT1.wax) {
     set(G, { track_loaded: 0, wax_loop_state: 0, wax_can_throw: 0 });
 }
 
-console.log(checks + (process.exitCode ? " checks, not all passed" : " checks passed"));
+// An older Mixxx, whose pads cannot take from the record: all that is above went as ever, and its
+// log is not filled with questions for what it does not have.
+if (DJMT1.wax && noTake) {
+    engine.setValue("[Wax]", "enabled", 1);
+    engine.setValue("[Wax]", "throw", 1);
+    for (const thru of [1, 0]) {
+        engine.setValue(G, "track_loaded", 1);
+        engine.setValue(G, "passthrough", thru);
+        for (const n of [1, 0]) {
+            engine.setValue(G, "wax_throwing", n);
+            for (let pad = 0; pad < 4; pad++) {
+                DJMT1.samplerPress(0, pad, 127);
+                DJMT1.samplerPress(0, pad, 0);
+                DJMT1.samplerEject(0, pad, 127);
+                DJMT1.samplerEject(0, pad, 0);
+            }
+        }
+        for (const cc of [13, 21, 77, 85]) { DJMT1.mixerA(0, cc, 90, 0xB0); }
+    }
+    DJMT1.shutdownBanks();
+    check("a Mixxx whose pads do not take is asked for that once, as the mapping starts (" + complaints.join(" ") + ")",
+        complaints.join() === "[Wax],take");
+    check("... and is told nothing that it does not know (" + unheard.join(" ") + ")", unheard.length === 0);
+}
+
+// With "pads take" on, the samplers' buttons only say that they are pressed, and when they are let
+// go of. What comes of it, and what their lights show, is Mixxx's.
+if (DJMT1.wax && !noTake) {
+    const GB = B.group;
+    const set = (g, all) => Object.keys(all).forEach((k) => engine.setValue(g, k, all[k]));
+    const all = () => writes.map((w) => w[0] + w[1] + w[2]).join();
+    const did = (fn) => {
+        writes.length = 0;
+        fn();
+        return all();
+    };
+    // Which lights the mixer is sent something for.
+    const painted = (fn) => {
+        Object.keys(leds).forEach((note) => { delete leds[note]; });
+        fn();
+        return Object.keys(leds).map(Number).sort((a, b) => a - b).join();
+    };
+    // The four messages that one button of the mixer has: hot cues and SELECT's second layer, each
+    // without and with SHIFT.
+    const buttonOf = (d, n) => {
+        const say = (name, note) => (v, status) => DJMT1[name](0, note, v, status || 0x90);
+        return {
+            s: d.samplers[n - 1],
+            light: () => leds[d.samplerPads[n - 1]],
+            pad: say("sampler" + d.deck + n, d.samplerPads[n - 1]),
+            padShift: say("sampler" + d.deck + n + "Eject", d.samplerPads[n - 1] + 64),
+            cue: say("hotcue" + d.deck + n, d.hotcues[n - 1]),
+            cueShift: say("hotcue" + d.deck + n + "Clear", d.hotcues[n - 1] + 64),
+        };
+    };
+    const ofA = [1, 2, 3, 4].map((n) => buttonOf(A, n));
+    const ofB = [1, 2, 3, 4].map((n) => buttonOf(B, n));
+    const eight = ofA.concat(ofB);
+    const [b1, b2, b3] = ofA;
+    const tap = (b) => { b.pad(127); b.pad(0); };
+    const nothingIn = { track_loaded: 0, play: 0, wax_loop: 0, pregain: 1 };
+    const aLoop = { track_loaded: 1, play: 0, wax_loop: 16, pregain: 1 };
+    const aSample = { track_loaded: 1, play: 0, wax_loop: 0, pregain: 1 };
+    const quiet = { wax_throwing: 0, wax_can_throw: 0, wax_loop_state: 0 };
+    const thru = (on) => [G, GB].forEach((g) => set(g, { track_loaded: 1, passthrough: on, wax_can_loop: on, wax_can_count: on }));
+
+    engine.setValue(SKIN, "pad_mode", 0);
+    eight.forEach((b) => set(b.s, nothingIn));
+    [G, GB].forEach((g) => set(g, quiet));
+    set("[Wax]", { take: 1, throw: 1, enabled: 1 });
+
+    for (const [what, sampler, deck, on] of [
+        ["empty", nothingIn, quiet, 1],
+        ["empty, while the deck loops", nothingIn, { wax_loop_state: 2, wax_can_throw: 1 }, 1],
+        ["empty, and the loop cannot be thrown yet", nothingIn, { wax_loop_state: 1, wax_can_throw: 0 }, 1],
+        ["with a loop", aLoop, quiet, 1],
+        ["with a loop that plays", { play: 1 }, quiet, 1],
+        ["with a loop that plays and is turned down to nothing", { pregain: 0 }, quiet, 1],
+        ["with a sample", aSample, quiet, 0],
+        ["with a sample that plays", { play: 1 }, quiet, 0],
+        ["empty, on a deck that is not on thru", nothingIn, quiet, 0],
+    ]) {
+        thru(on);
+        [G, GB].forEach((g) => set(g, deck));
+        eight.forEach((b) => set(b.s, sampler));
+        check("pads take: one that is " + what + " says that it is pressed, and that it is let go of",
+            eight.every((b) => did(() => b.pad(127)) === b.s + "wax_pad1" && did(() => b.pad(0)) === b.s + "wax_pad0"));
+        check("... SHIFT + button that it is to be emptied", eight.every((b) =>
+            did(() => { b.padShift(127); b.padShift(0); }) === b.s + "wax_pad_clear1," + b.s + "wax_pad_clear0"));
+    }
+    eight.forEach((b) => set(b.s, nothingIn));
+    thru(1);
+    set(G, { wax_throwing: 2 });
+    check("... one that a loop is on its way to, too", did(() => tap(b2)) === b2.s + "wax_pad1," + b2.s + "wax_pad0"
+        && did(() => b2.padShift(127)) === b2.s + "wax_pad_clear1," + b2.s + "wax_pad_clear0");
+    set(G, { wax_throwing: 0 });
+    check("... SHIFT let go of before the button is no other press", did(() => { b2.padShift(127); b2.pad(0); })
+        === b2.s + "wax_pad_clear1," + b2.s + "wax_pad_clear0");
+    check("... two at once are two", did(() => { b1.pad(127); b3.pad(127); b1.pad(0); b3.pad(0); })
+        === b1.s + "wax_pad1," + b3.s + "wax_pad1," + b1.s + "wax_pad0," + b3.s + "wax_pad0");
+    b1.pad(127);
+    check("... should the mixer's word that it was let go of have got lost, the next press is one still",
+        did(() => b1.pad(127)) === b1.s + "wax_pad0," + b1.s + "wax_pad1");
+    b1.pad(0);
+
+    // Whatever has become of it, of SHIFT, SELECT, ACTIVE and the options until it is let go of.
+    const none = () => {};
+    const active = () => DJMT1.samplerHoldA(0, A.samplerModeLed, 127);
+    for (const [how, meanwhile, letGo, after] of [
+        ["as it was pressed", none, "pad", none],
+        ["with SHIFT", none, "padShift", none],
+        ["after SELECT", none, "cue", none],
+        ["after SELECT, with SHIFT", none, "cueShift", none],
+        ["after ACTIVE", active, "pad", active],
+        ["after ACTIVE, with a loop in it by now", () => { active(); set(b2.s, aLoop); }, "pad", active],
+        ["after ACTIVE and SELECT, with a loop in it by now", () => { active(); set(b2.s, aLoop); }, "cue", active],
+        ["with a loop in it that plays by now", () => { set(b2.s, aLoop); set(b2.s, { play: 1 }); }, "pad", none],
+        ["when the buttons are for cue loops", () => set(SKIN, { pad_mode: 1 }), "pad", () => set(SKIN, { pad_mode: 0 })],
+        ["when they are for loop rolls, with SHIFT", () => set(SKIN, { pad_mode: 2 }), "padShift", () => set(SKIN, { pad_mode: 0 })],
+        ["when pads do not take any more", () => set("[Wax]", { take: 0 }), "pad", () => set("[Wax]", { take: 1 })],
+        ["when pads do not take any more, after SELECT", () => set("[Wax]", { enabled: 0 }), "cue", () => set("[Wax]", { enabled: 1 })],
+        ["when thru is off", () => thru(0), "cue", () => thru(1)],
+    ]) {
+        b2.pad(127);
+        meanwhile();
+        const said = did(() => { b2[letGo](0); b2[letGo](0); });
+        after();
+        set(b2.s, nothingIn);
+        check("... let go of " + how + ": the sampler that was told of the press is told, and once (" + said + ")", said === b2.s + "wax_pad0");
+    }
+    b2.pad(127);
+    check("... a note-off lets go of it, whatever its velocity", did(() => b2.pad(0x40, 0x80)) === b2.s + "wax_pad0");
+    b1.pad(127);
+    b3.pad(127);
+    check("... the mapping ends while two are held: they are let go of", did(() => DJMT1.shutdownBanks()) === b1.s + "wax_pad0," + b3.s + "wax_pad0");
+    check("... once", did(() => { DJMT1.shutdownBanks(); b1.pad(0); b3.pad(0); }) === "");
+    set(G, { wax_can_slice: 1 });
+    check("... in hot cue mode the same button is still the loop's beat", did(() => { b2.cue(127); b2.pad(0); }) === G + "wax_slice_21," + G + "wax_slice_20");
+    set(G, { wax_can_slice: 0 });
+    for (const mode of [1, 2]) {
+        engine.setValue(SKIN, "pad_mode", mode);
+        thru(0);
+        const said = did(() => { tap(b1); b1.padShift(127); });
+        check("... for " + ["cue loops", "loop rolls"][mode - 1] + " they are the track's, as ever", !/wax_pad/.test(said) && said.length > 0);
+        thru(1);
+    }
+    engine.setValue(SKIN, "pad_mode", 0);
+
+    // ACTIVE lit: what is in there sounds for as long as the button is held.
+    check("ACTIVE is off to begin with", DJMT1.samplerHold[0] === false);
+    active();
+    set(b1.s, nothingIn);
+    set(b2.s, aLoop);
+    set(b3.s, aSample);
+    check("ACTIVE lit: a loop sounds for as long as its button is held", did(() => b2.pad(127)) === b2.s + "cue_gotoandplay1"
+        && did(() => b2.pad(0)) === b2.s + "play0," + b2.s + "cue_gotoandstop1");
+    check("... a sample too", did(() => tap(b3)) === b3.s + "cue_gotoandplay1," + b3.s + "play0," + b3.s + "playposition0");
+    check("... also if SHIFT is pressed before it is let go of", did(() => { b2.pad(127); b2.padShift(0); })
+        === b2.s + "cue_gotoandplay1," + b2.s + "play0," + b2.s + "cue_gotoandstop1");
+    check("... or ACTIVE", did(() => { b2.pad(127); active(); b2.pad(0); active(); })
+        === b2.s + "cue_gotoandplay1," + b2.s + "play0," + b2.s + "cue_gotoandstop1");
+    set(b2.s, { pregain: 0 });
+    check("... turned down to nothing it is to be heard", did(() => tap(b2)).startsWith(b2.s + "pregain"));
+    check("... an empty one takes", did(() => b1.pad(127)) === b1.s + "wax_pad1");
+    set(b1.s, aLoop);
+    check("... and letting go of it does not stop what has come", did(() => b1.pad(0)) === b1.s + "wax_pad0");
+    check("... from then on it sounds while it is held", did(() => b1.pad(127)) === b1.s + "cue_gotoandplay1");
+    b1.pad(0);
+    check("... SHIFT + button empties it", did(() => { b2.padShift(127); b2.padShift(0); }) === b2.s + "wax_pad_clear1," + b2.s + "wax_pad_clear0");
+    set(b2.s, { wax_pad_lamp: 1 });
+    const lampOn = b2.light();
+    set(b2.s, { wax_pad_lamp: 0 });
+    check("... and its light is Mixxx's there as well", lampOn === 0x7F && b2.light() === 0);
+    active();
+    set(b2.s, { pregain: 1 });
+    check("ACTIVE off: a press is Mixxx's again", did(() => tap(b2)) === b2.s + "wax_pad1," + b2.s + "wax_pad0");
+
+    // The lights.
+    const lamps = (g, on) => g.forEach((b) => set(b.s, { wax_pad_lamp: on }));
+    eight.forEach((b) => set(b.s, aLoop));
+    lamps(eight, 0);
+    check("the light is the one that Mixxx has for it: off, though it holds a loop", eight.every((b) => b.light() === 0));
+    lamps(eight, 1);
+    check("... on", eight.every((b) => b.light() === 0x7F));
+    eight.forEach((b) => set(b.s, nothingIn));
+    check("... on, though it is empty", eight.every((b) => b.light() === 0x7F));
+    check("... each by itself, and nothing else is painted for it",
+        eight.every((b, i) => painted(() => lamps([b], 0)) === String(DJMT1.BANKS[i >> 2].samplerPads[i % 4])));
+    set(G, { wax_throwing: 2 });
+    check("... nothing blinks by the mapping's own clock", timers.length === 0 && b2.light() === 0);
+    set(b2.s, { wax_pad_lamp: 1 });
+    tick();
+    check("... only as Mixxx says", b2.light() === 0x7F);
+    set("[Wax]", { take: 0 });
+    check("pads take is switched off while a loop is on its way: the button blinks by itself, as ever", timers.length === 1);
+    const seen = [0, 1, 2, 3].map(() => { tick(); return b2.light(); });
+    check("... on and off", seen.join() === "0,127,0,127" || seen.join() === "127,0,127,0");
+    set("[Wax]", { take: 1 });
+    set(b2.s, { wax_pad_lamp: 0 });
+    tick();
+    check("... and on: the light is Mixxx's again", timers.length === 0 && b2.light() === 0);
+    set(G, { wax_throwing: 0 });
+    for (const mode of [1, 2]) {
+        engine.setValue(SKIN, "pad_mode", mode);
+        check("for " + ["cue loops", "loop rolls"][mode - 1] + " the lights are not the samplers'", painted(() => { lamps(eight, 1); lamps(eight, 0); }) === "");
+    }
+    lamps([b1], 1);
+    engine.setValue(SKIN, "pad_mode", 0);
+    check("... and when they are, they are as Mixxx has them by then", b1.light() === 0x7F && b2.light() === 0);
+
+    // The switch, and the two it needs: at any time.
+    eight.forEach((b) => set(b.s, aLoop));
+    lamps(eight, 0);
+    set(b1.s, nothingIn);
+    set(ofB[0].s, nothingIn);
+    for (const k of ["take", "throw", "enabled"]) {
+        set("[Wax]", { [k]: 0 });
+        check("[Wax]," + k + " off: the lights say what holds something, at once and on both decks",
+            eight.every((b) => b.light() === (b === b1 || b === ofB[0] ? 0 : 0x7F)));
+        check("... whatever Mixxx's lamps do", painted(() => { lamps(eight, 1); lamps(eight, 0); }) === "");
+        check("... an empty button loads the selected track", did(() => tap(b1)) === b1.s + "LoadSelectedTrack1");
+        check("... one with a loop plays it", did(() => tap(b2)) === b2.s + "cue_gotoandplay1");
+        check("... SHIFT + button takes it out", did(() => b2.padShift(127)) === b2.s + "eject1," + b2.s + "eject0");
+        b1.pad(127);
+        set("[Wax]", { [k]: 1 });
+        check("... on again: the lights are Mixxx's, at once and on both decks", eight.every((b) => b.light() === 0));
+        check("... and a button that was pressed before that is let go of like any other", did(() => b1.pad(0)) === "");
+        check("... the next press is Mixxx's", did(() => tap(b1)) === b1.s + "wax_pad1," + b1.s + "wax_pad0");
+    }
+    set("[Wax]", { take: 0 });
+    check("while it is off, the other two change nothing", painted(() => { set("[Wax]", { throw: 0 }); set("[Wax]", { throw: 1, enabled: 0 }); set("[Wax]", { enabled: 1 }); }) === "");
+    active();
+    b2.pad(127);
+    set("[Wax]", { take: 1 });
+    check("held down to play as it is switched on: it plays until it is let go of", did(() => b2.pad(0)) === b2.s + "play0," + b2.s + "cue_gotoandstop1");
+    active();
+
+    // What the channel's TRIM and fader do, for how loud a pad is to be: whether pads take or not.
+    for (const take of [1, 0]) {
+        set("[Wax]", { take });
+        const moved = (fn) => { did(fn); return writes.length === 1 ? writes[0] : [all()]; };
+        const says = (fn, g, k, from, to) => { const [wg, wk, v] = moved(fn); return wg === g && wk === k && v >= from && v <= to; };
+        const which = take ? "pads take: " : "they do not: ";
+        check(which + "the channel's fader is told to Mixxx, up", says(() => DJMT1.mixerA(0, 21, 127, 0xB0), G, "wax_mixer_fader", 1, 1));
+        check("... half way", says(() => DJMT1.mixerA(0, 21, 64, 0xB0), G, "wax_mixer_fader", 0.1, 0.6));
+        check("... as it is used for a loop that is thrown", DJMT1.mixerLevel(0) === values[key(G, "wax_mixer_fader")]);
+        check("... down, with SHIFT", says(() => DJMT1.mixerA(0, 85, 0, 0xB0), G, "wax_mixer_fader", 0, 0));
+        check("... TRIM, in the middle", says(() => DJMT1.mixerA(0, 13, 64, 0xB0), G, "wax_mixer_trim", 1, 1));
+        check("... up, as a factor", says(() => DJMT1.mixerA(0, 13, 127, 0xB0), G, "wax_mixer_trim", 2.8, 2.85));
+        check("... down, with SHIFT", says(() => DJMT1.mixerA(0, 77, 0, 0xB0), G, "wax_mixer_trim", 0, 0));
+        check("... those of the other channel are the other deck's", says(() => DJMT1.mixerB(0, 22, 127, 0xB0), GB, "wax_mixer_fader", 1, 1)
+            && says(() => DJMT1.mixerB(0, 14, 64, 0xB0), GB, "wax_mixer_trim", 1, 1));
+        check("... and nothing else of the mixer is", did(() => { for (const cc of [14, 15, 17, 19, 22, 23, 24]) { DJMT1.mixerA(0, cc, 50, 0xB0); } }) === "");
+        DJMT1.mixerA(0, 13, 64, 0xB0);
+        DJMT1.mixerA(0, 21, 127, 0xB0);
+    }
+
+    // SHIFT + AUTO LOOP and SHIFT + ACTIVE among the samplers stay what they are.
+    set("[Wax]", { take: 1 });
+    eight.forEach((b) => set(b.s, nothingIn));
+    check("pads take: SHIFT + AUTO LOOP is how loud the deck's four are", did(() => DJMT1.auto_loop_a_sampler_shift(0, 0, 127, 0xB0, G)) !== ""
+        && writes.map((w) => w[0] + w[1]).join() === A.samplers.map((s) => s + "pregain").join());
+    thru(0);
+    check("... and its push as loud as they were", did(() => DJMT1.auto_loop_a_push_sampler_shift(0, 0, 127, 0x90, G)) === A.samplers.map((s) => s + "pregain1").join());
+    check("... SHIFT + ACTIVE is repeat", did(() => DJMT1.samplerRepeatA(0, 0, 127)) === A.samplers.map((s) => s + "repeat1").join());
+    DJMT1.samplerRepeatA(0, 0, 127);
+
+    // The next start of Mixxx: it is on already.
+    DJMT1.shutdownBanks();
+    connections.length = 0;
+    timers = [];
+    eight.forEach((b) => set(b.s, aLoop));
+    lamps(eight, 0);
+    lamps([b2], 1);
+    const next = load();
+    check("a mapping that starts says nothing of the mixer, which it does not know yet", !/wax_mixer|wax_pad/.test(did(() => next.initBanks())));
+    check("... and the lights are Mixxx's at once", eight.every((b) => b.light() === (b === b2 ? 0x7F : 0)));
+    check("... as the presses are", did(() => { next.samplerPress(0, 0, 127); next.samplerPress(0, 0, 0); }) === b1.s + "wax_pad1," + b1.s + "wax_pad0");
+}
+
+console.log(checks + (process.exitCode ? " checks, not all passed" : " checks passed")
+    + (noTake ? " (pads that do not take)" : ""));

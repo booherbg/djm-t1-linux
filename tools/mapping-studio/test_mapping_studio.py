@@ -560,13 +560,79 @@ class TestBankControl(unittest.TestCase):
                                          encoding="utf-8") as f:
             f.write(self.script())
         try:
-            for extra in ([], ["--no-skin"], ["--late-skin"]):
+            for extra in ([], ["--no-skin"], ["--late-skin"], ["--no-take"]):
                 r = subprocess.run(["node", self.HARNESS, f.name] + extra,
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         finally:
             os.unlink(f.name)
 
+
+class TestPadsThatTake(unittest.TestCase):
+    """Sampler buttons that take loops from the record (banks.py, take). What they do is in
+    TestBankControl's harness; here, that nothing else has changed for them."""
+
+    PROFILE = TestPageNav.PROFILE
+    HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "tools", "compare_harness.js")
+    # What such a script says, and no other one does.
+    WORDS = ("wax_pad", "wax_mixer", '"take"', "takes()", "hasTake")
+
+    def scripts(self):
+        """Without them and with them, and the mapping."""
+        p = Profile.load(self.PROFILE)
+        self.assertTrue(p.data["banks"].pop("take"))
+        _xml, before, _fn = export_mixxx.export(p)
+        xml, after, _fn = export_mixxx.export(Profile.load(self.PROFILE))
+        return before, after, xml
+
+    def test_the_script_only_gets_longer(self):
+        # Switched off, they are what they were: the old lines are all there, in their order.
+        before, after, _xml = self.scripts()
+        rest = iter(after.split("\n"))
+        gone = [line for line in before.split("\n") if line not in rest]
+        self.assertEqual(gone, [])
+        for word in self.WORDS:
+            self.assertNotIn(word, before)
+            self.assertIn(word, after)
+
+    def test_they_need_a_mixxx_that_loops_records(self):
+        p = Profile.load(self.PROFILE)
+        p.data.pop("thru_wax")
+        _xml, js, _fn = export_mixxx.export(p)
+        for word in self.WORDS:
+            self.assertNotIn(word, js)
+
+    def test_the_other_mappings_do_not_have_them(self):
+        for name in ("pioneer-djm-t1.json", "reloop-ready.json"):
+            p = Profile.load(os.path.join(os.path.dirname(self.PROFILE), name))
+            xml, js, _fn = export_mixxx.export(p)
+            for word in self.WORDS:
+                self.assertNotIn(word, js, name)
+                self.assertNotIn(word, xml, name)
+
+    def test_the_doc_says_what_a_press_does(self):
+        doc = os.path.join(os.path.dirname(self.HARNESS), "mapping_doc.py")
+        r = subprocess.run([sys.executable, doc, self.PROFILE],
+                           capture_output=True, text=True, encoding="utf-8",
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # The table belongs to its point of the list, so it is indented like that.
+        self.assertIn("\n\n  | The sampler | a press | SHIFT + press |\n  |---|---|---|\n", r.stdout)
+        self.assertIn("\n  | is ready | starts on the next 1 | empties it |\n", r.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_switched_off_they_make_the_same_calls(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [os.path.join(folder, n) for n in ("before.js", "after.js", "mapping.xml")]
+            for path, text in zip(paths, self.scripts()):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            for extra in ([], ["--no-take"]):
+                r = subprocess.run(["node", self.HARNESS] + paths + extra,
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 class TestFxSections(unittest.TestCase):
