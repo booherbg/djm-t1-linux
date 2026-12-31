@@ -599,7 +599,7 @@ class TestFxSections(unittest.TestCase):
 
     def test_knob_choice_names_a_control_per_unit(self):
         _xml, js, _fn = export_mixxx.export(self.profile())
-        self.assertIn('"[TerminalWide]",\n                    "fx4_knob_drywet"', js)
+        self.assertIn('"[TerminalWide]",\n                    "fx4_knob"', js)
         self.assertIn(".followFxChoices();", js)
 
     def test_a_bad_knob_choice_is_refused(self):
@@ -609,6 +609,12 @@ class TestFxSections(unittest.TestCase):
             p.data["fx_sections"][0]["knob_choice"] = bad
             with self.assertRaises(ValueError):
                 export_mixxx.export(p)
+
+    def test_a_filter_choice_needs_the_filter_it_turns(self):
+        p = self.profile()
+        p.data["fx_sections"][0].pop("filter")
+        with self.assertRaises(ValueError):
+            export_mixxx.export(p)
 
     def test_no_sections_means_no_code(self):
         p = self.profile()

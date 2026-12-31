@@ -163,10 +163,11 @@ DJMT1.fx2Level1(0, 0, 127);
 check("... and its knobs drive unit 4", params[key(S(4, 1), "meta")] === 1);
 
 // Each unit's knob_choice control picks what DRY/WET turns: 0 the super knob
-// (the default), 1 dry/wet.
-const C = (n) => ["[TerminalWide]", "fx" + n + "_knob_drywet"];
-check("every unit has a knob choice, super then dry/wet",
-    [F1, F2].every((d) => d.knobChoice && d.knobChoice.keys.join() === "super1,mix"
+// (the default), 1 dry/wet, 2 the deck's own filter.
+const C = (n) => ["[TerminalWide]", "fx" + n + "_knob"];
+const Q = (n) => "[QuickEffectRack1_[Channel" + n + "]]";
+check("every unit has a knob choice: super, dry/wet, filter",
+    [F1, F2].every((d) => d.knobChoice && d.knobChoice.keys.join() === "super1,mix,filter"
         && d.knobChoice.controls.length === 2)
     && F2.knobChoice.controls[1].join() === C(4).join());
 check("soft takeover covers both of a unit's knob targets",
@@ -192,6 +193,51 @@ DJMT1.fxChoice[1][1] = undefined;   // as if the skin had never made the control
 DJMT1.fx2Mix(0, 0, 0);
 check("with no choice control the knob turns knob_key",
     params[key(U(4), F2.knobKey)] === 0);
+
+// The filter: Mixxx's quick effect of the section's own deck.
+check("each section's filter is its own deck's", F1.filter === Q(1) && F2.filter === Q(2));
+check("the filter has no soft takeover: it is where the knob is",
+    ![1, 2].some((n) => takeover.has(key(Q(n), "super1"))));
+press("fx1Select1");
+const unit1 = [params[key(U(1), "super1")], params[key(U(1), "mix")]].join();
+engine.setValue(...C(1), 2);
+check("a filter that the knob has not touched yet is left alone",
+    params[key(Q(1), "super1")] === undefined);
+DJMT1.fx1Mix(0, 0, 0);
+check("unit 1's button on filter: the knob at the left closes deck 1's filter at once",
+    params[key(Q(1), "super1")] === 0);
+DJMT1.fx1Mix(0, 0, 127);
+check("... from there to the right end in one step, with nothing to pick up",
+    params[key(Q(1), "super1")] === 1);
+check("... in the middle, a step or two either side too, it is off",
+    [62, 64, 66].every((v) => {
+        DJMT1.fx1Mix(0, 0, v);
+        return params[key(Q(1), "super1")] === 0.5;
+    }));
+check("... and unit 1's own knobs stay as they were",
+    [params[key(U(1), "super1")], params[key(U(1), "mix")]].join() === unit1);
+check("... nor is deck 2's filter touched", params[key(Q(2), "super1")] === undefined);
+values[key(Q(1), "enabled")] = 0;
+DJMT1.fx1Mix(0, 0, 20);
+check("a filter that something has switched off is on again with the first turn",
+    get(Q(1), "enabled") === 1);
+const closed = params[key(Q(1), "super1")];
+press("fx1Select2");
+DJMT1.fx1Mix(0, 0, 127);
+check("the second ASSIGN: the knob is unit 2's, the filter stays as it was left",
+    params[key(Q(1), "super1")] === closed && params[key(U(2), "super1")] === 1);
+press("fx1Select1");
+check("... and coming back does not move it until the knob moves",
+    params[key(Q(1), "super1")] === closed);
+DJMT1.fx1Mix(0, 0, 100);
+check("... then it is where the knob is", params[key(Q(1), "super1")] === DJMT1.fxKnob(100));
+engine.setValue(...C(2), 2);
+engine.setValue(...C(1), 0);
+check("the knob given back to super on unit 1, still the filter on unit 2: it stays",
+    params[key(Q(1), "super1")] === DJMT1.fxKnob(100));
+engine.setValue(...C(2), 1);
+check("no knob of that deck turns the filter any more: it is off, not stuck",
+    params[key(Q(1), "super1")] === 0.5);
 
 DJMT1.fxLedsOff();
 check("shutdown: every FX light off",

@@ -33,8 +33,9 @@ knob at once).
 `knob_choice` lets a control elsewhere - a skin button, one per unit - pick
 that per unit instead:
 
-    "knob_choice": {"control": "[TerminalWide],fx{unit}_knob_drywet",
-                    "keys": ["super1", "mix"]}
+    "knob_choice": {"control": "[TerminalWide],fx{unit}_knob",
+                    "keys": ["super1", "mix", "filter"]},
+    "filter": "[QuickEffectRack1_[Channel1]]"
 
 `{unit}` is the unit's number, and the control's value indexes `keys`. Until
 the control exists (on the Pi the controller starts before the skin has
@@ -42,6 +43,14 @@ loaded; a mapping run with another skin never sees it) the knob turns
 `knob_key`. The mapping retries the connection once a second for 30 s. Soft
 takeover covers every key, so switching a unit over makes the knob pick up
 the other control where it stands rather than jump it.
+
+Except "filter". That key is no control of the unit's: it is the super knob of
+the group named by `filter`, the section's deck's own filter in Mixxx (its
+quick effect), which plays whatever the units do. Left of the middle takes the
+highs away, right of it the lows, both down to nothing, and in the middle it
+is off. It has no soft takeover: the filter is where the knob is, from the
+first move on, and one that something has switched off is switched on by it.
+When no unit's knob turns the filter any more it goes back to the middle.
 
 Each entry names panel controls by id; their lights are read from the
 controls' base-layer outputs. The handlers are generated with names derived
@@ -101,6 +110,9 @@ def _knob_choice(section, units):
             raise ValueError(f"fx_sections {section['name']}: knob_choice control "
                              f"{c['control']!r} is not \"[Group],key\"")
         controls.append([group, key])
+    if "filter" in keys and not section.get("filter"):
+        raise ValueError(f"fx_sections {section['name']}: a knob that turns the "
+                         f"filter needs \"filter\", the group it is in")
     return {"controls": controls, "keys": keys}
 
 
@@ -125,6 +137,7 @@ def _table(profile):
             "slots": n_slots,
             "knobKey": s.get("knob_key", "mix"),
             "knobChoice": _knob_choice(s, units),
+            "filter": s.get("filter"),
             "selectLeds": [_led(controls, cid, name) for cid in s["select"]],
             "onLed": _led(controls, s["on"], name) if s.get("on") else None,
             "slotLeds": [_led(controls, cid, name) for cid in s["slots"]],
@@ -199,11 +212,33 @@ def generate(profile, prefix):
         "    return d.knobChoice.keys[Math.max(0, Math.min(d.knobChoice.keys.length - 1, i))];",
         "};",
         "",
+        "// Whether section s's knob turns the deck's filter, on either unit.",
+        f"{p}.fxHasFilter = function (s) {{",
+        f"    var keys = {p}.FX_SECTIONS[s].knobChoice.keys;",
+        f"    return {p}.fxChoice[s].some(function (i) {{",
+        '        return keys[i] === "filter";',
+        "    });",
+        "};",
+        "",
+        "// The deck's own filter: 0 to 0.5 takes the highs away, 0.5 to 1 the",
+        "// lows. Where the knob is, always: no soft takeover, and switched on.",
+        f"{p}.fxTurnFilter = function (s, position) {{",
+        f"    var g = {p}.FX_SECTIONS[s].filter;",
+        '    if (!engine.getValue(g, "enabled")) {',
+        '        engine.setValue(g, "enabled", 1);',
+        "    }",
+        '    engine.setParameter(g, "super1", position);',
+        "};",
+        "",
         "// Follow unit k's choice control; false while it does not exist yet.",
         f"{p}.connectFxChoice = function (s, k) {{",
         f"    var c = {p}.FX_SECTIONS[s].knobChoice.controls[k];",
         "    var conn = engine.makeConnection(c[0], c[1], function (value) {",
+        f"        var had = {p}.fxHasFilter(s);",
         f"        {p}.fxChoice[s][k] = Math.round(value);",
+        f"        if (had && !{p}.fxHasFilter(s)) {{",
+        f"            {p}.fxTurnFilter(s, 0.5);",
+        "        }",
         "    });",
         "    if (!conn) {",
         "        return false;",
@@ -251,7 +286,9 @@ def generate(profile, prefix):
         "        for (var k = 0; k < d.units.length; k++) {",
         "            var u = d.units[k];",
         "            for (var j = 0; j < keys.length; j++) {",
-        "                engine.softTakeover(u, keys[j], true);",
+        '                if (keys[j] !== "filter") {',
+        "                    engine.softTakeover(u, keys[j], true);",
+        "                }",
         "            }",
         "            for (var n = 0; n < d.slots; n++) {",
         '                engine.softTakeover(d.slotGroups[k][n], "meta", true);',
@@ -336,7 +373,12 @@ def generate(profile, prefix):
         "};",
         "",
         f"{p}.fxTurnMix = function (s, value) {{",
-        f'    engine.setParameter({p}.fxUnit(s), {p}.fxKnobKey(s), {p}.fxKnob(value));',
+        f"    var k = {p}.fxKnobKey(s);",
+        '    if (k === "filter") {',
+        f"        {p}.fxTurnFilter(s, {p}.fxKnob(value));",
+        "        return;",
+        "    }",
+        f"    engine.setParameter({p}.fxUnit(s), k, {p}.fxKnob(value));",
         "};",
         "",
         f"{p}.fxTurnLevel = function (s, n, value) {{",

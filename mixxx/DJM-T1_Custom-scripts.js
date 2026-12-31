@@ -3,7 +3,7 @@
 //
 // Controller: DJM-T1_Custom
 // Layer:      base
-// Generated:  2026-12-26
+// Generated:  2026-12-31
 
 var DJMT1 = {};
 
@@ -1204,18 +1204,20 @@ DJMT1.FX_SECTIONS = [
             "controls": [
                 [
                     "[TerminalWide]",
-                    "fx1_knob_drywet"
+                    "fx1_knob"
                 ],
                 [
                     "[TerminalWide]",
-                    "fx2_knob_drywet"
+                    "fx2_knob"
                 ]
             ],
             "keys": [
                 "super1",
-                "mix"
+                "mix",
+                "filter"
             ]
         },
+        "filter": "[QuickEffectRack1_[Channel1]]",
         "selectLeds": [
             {
                 "status": 144,
@@ -1281,18 +1283,20 @@ DJMT1.FX_SECTIONS = [
             "controls": [
                 [
                     "[TerminalWide]",
-                    "fx3_knob_drywet"
+                    "fx3_knob"
                 ],
                 [
                     "[TerminalWide]",
-                    "fx4_knob_drywet"
+                    "fx4_knob"
                 ]
             ],
             "keys": [
                 "super1",
-                "mix"
+                "mix",
+                "filter"
             ]
         },
+        "filter": "[QuickEffectRack1_[Channel2]]",
         "selectLeds": [
             {
                 "status": 144,
@@ -1382,11 +1386,33 @@ DJMT1.fxKnobKey = function (s) {
     return d.knobChoice.keys[Math.max(0, Math.min(d.knobChoice.keys.length - 1, i))];
 };
 
+// Whether section s's knob turns the deck's filter, on either unit.
+DJMT1.fxHasFilter = function (s) {
+    var keys = DJMT1.FX_SECTIONS[s].knobChoice.keys;
+    return DJMT1.fxChoice[s].some(function (i) {
+        return keys[i] === "filter";
+    });
+};
+
+// The deck's own filter: 0 to 0.5 takes the highs away, 0.5 to 1 the
+// lows. Where the knob is, always: no soft takeover, and switched on.
+DJMT1.fxTurnFilter = function (s, position) {
+    var g = DJMT1.FX_SECTIONS[s].filter;
+    if (!engine.getValue(g, "enabled")) {
+        engine.setValue(g, "enabled", 1);
+    }
+    engine.setParameter(g, "super1", position);
+};
+
 // Follow unit k's choice control; false while it does not exist yet.
 DJMT1.connectFxChoice = function (s, k) {
     var c = DJMT1.FX_SECTIONS[s].knobChoice.controls[k];
     var conn = engine.makeConnection(c[0], c[1], function (value) {
+        var had = DJMT1.fxHasFilter(s);
         DJMT1.fxChoice[s][k] = Math.round(value);
+        if (had && !DJMT1.fxHasFilter(s)) {
+            DJMT1.fxTurnFilter(s, 0.5);
+        }
     });
     if (!conn) {
         return false;
@@ -1434,7 +1460,9 @@ DJMT1.initFxSections = function () {
         for (var k = 0; k < d.units.length; k++) {
             var u = d.units[k];
             for (var j = 0; j < keys.length; j++) {
-                engine.softTakeover(u, keys[j], true);
+                if (keys[j] !== "filter") {
+                    engine.softTakeover(u, keys[j], true);
+                }
             }
             for (var n = 0; n < d.slots; n++) {
                 engine.softTakeover(d.slotGroups[k][n], "meta", true);
@@ -1519,7 +1547,12 @@ DJMT1.fxPressNextChain = function (s, value) {
 };
 
 DJMT1.fxTurnMix = function (s, value) {
-    engine.setParameter(DJMT1.fxUnit(s), DJMT1.fxKnobKey(s), DJMT1.fxKnob(value));
+    var k = DJMT1.fxKnobKey(s);
+    if (k === "filter") {
+        DJMT1.fxTurnFilter(s, DJMT1.fxKnob(value));
+        return;
+    }
+    engine.setParameter(DJMT1.fxUnit(s), k, DJMT1.fxKnob(value));
 };
 
 DJMT1.fxTurnLevel = function (s, n, value) {
