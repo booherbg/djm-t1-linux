@@ -87,8 +87,10 @@ For pad *N* (1-4), base = `0x1B + 4*(N-1)`, then:
 
 | Other | A/C | C/D |
 |---|---|---|
-| ACTIVE | Note `0x2C` (44) | Note `0x2E` (46) |
-| PLAY MODE | Note `0x6C` (108) | Note `0x6E` (110) |
+| ACTIVE, in HOT CUE mode | Note `0x2B` (43) | Note `0x2D` (45) |
+| ACTIVE, in HOT CUE mode, with SHIFT | Note `0x6B` (107) | Note `0x6D` (109) |
+| ACTIVE, in SAMPLER mode | Note `0x2C` (44) | Note `0x2E` (46) |
+| PLAY MODE (ACTIVE in SAMPLER mode, with SHIFT) | Note `0x6C` (108) | Note `0x6E` (110) |
 
 Global: SNAP / QUANTIZE = Note `0x31` (49).
 
