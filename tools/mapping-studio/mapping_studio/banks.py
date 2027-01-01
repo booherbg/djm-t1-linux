@@ -77,7 +77,7 @@ def _second_mode(profile):
 SECOND_MODES = ("sampler", "cueloop", "looproll")
 
 
-def _takes(profile):
+def takes(profile):
     """The profile's optional `banks.take`: sampler buttons that take from the record.
 
     For a Mixxx that can do that (with `thru_wax`). While its switch for it, [Wax],take, is on
@@ -191,7 +191,7 @@ def generate(profile, prefix):
            ""]
 
     wax = bool(profile.data.get("thru_wax"))
-    take = _takes(profile)
+    take = takes(profile)
 
     # The table the handlers read. Keeping it as data rather than baking the
     # numbers into each function means a re-export is a one-line diff.
@@ -1345,7 +1345,7 @@ def _second_mode_js(profile, prefix):
         profile.data.get("thru_wax")) else ""
     held = "".join(line + "\n" for line in _let_go(profile, prefix, "        "))
     release = f"    if (value === 0) {{\n{held}    }}\n" if held else ""
-    return (_lines_if(_takes(profile), "@TAKE@", _SECOND_MODE_JS)
+    return (_lines_if(takes(profile), "@TAKE@", _SECOND_MODE_JS)
             .replace("@THRU@\n", guard).replace("@BLINK@\n", blink)
             .replace("@RELEASE@\n", release)
             .replace("@VOLUME@", volume)
@@ -1445,7 +1445,7 @@ def sampler_volume(profile, prefix, target, call):
     deck. SHIFT + push (samplerTurnBack) on thru stays what it is for the record. In hot cue
     mode `sampler_volume` is "stays": only while those buttons are the loops' there too."""
     wanted = target.get("sampler_volume")
-    if not (wanted and profile.data.get("thru_wax")) or (wanted == "stays" and not _takes(profile)):
+    if not (wanted and profile.data.get("thru_wax")) or (wanted == "stays" and not takes(profile)):
         return []
     i = next(n for n, d in enumerate(_decks(profile)) if d["group"] == target["group"])
     thru = f' && !{prefix}.onThru("{target["group"]}")' if "TurnBack" in call else ""
@@ -1556,7 +1556,7 @@ def generate_actions(profile, prefix):
             g, k = a["group"], a["key"]
             out += [f"{prefix}.{a['id']} = function (ch, ctrl, value, status) {{",
                     "    var down = value > 0 && (status & 0xF0) !== 0x80;"]
-            if a.get("phones") and _takes(profile):
+            if a.get("phones") and takes(profile):
                 i = [d["deck"] for d in _decks(profile)].index(a["phones"])
                 out += ["    if (!down) {", f"        {prefix}.phonesTold({i}, false);", "    }"]
             instead = a.get("on_thru")

@@ -1677,6 +1677,7 @@ DJMT1.FX_SECTIONS = [
             ]
         },
         "filter": "[QuickEffectRack1_[Channel1]]",
+        "filterLoop": "[Channel1]",
         "selectLeds": [
             {
                 "status": 144,
@@ -1756,6 +1757,7 @@ DJMT1.FX_SECTIONS = [
             ]
         },
         "filter": "[QuickEffectRack1_[Channel2]]",
+        "filterLoop": "[Channel2]",
         "selectLeds": [
             {
                 "status": 144,
@@ -1863,6 +1865,60 @@ DJMT1.fxTurnFilter = function (s, position) {
     engine.setParameter(g, "super1", position);
 };
 
+// The filter that section s's knob turns: its deck's own, or that of the
+// loop whose parts the deck's buttons are, if that is wanted.
+DJMT1.fxFilterGroup = function (s) {
+    var d = DJMT1.FX_SECTIONS[s];
+    var n = DJMT1.hasLoopFilter && engine.getValue("[Wax]", "filter_loop") > 0
+        ? engine.getValue(d.filterLoop, "wax_parts_of") : 0;
+    return n > 0 ? "[QuickEffectRack1_[Sampler" + n + "]]" : d.filter;
+};
+
+// A filter is where the knob is as long as the knob is for that one only.
+// Coming from another one it has to come by where this one was left, or a
+// step or three beside that. Here by section: the group, whether it waits,
+// and where the knob is.
+DJMT1.fxFilterAt = [];
+DJMT1.FX_FILTER_NEAR = 0.03;
+// The loops' filters that somebody has turned, and with which section's knob.
+DJMT1.fxLoopFilters = {};
+// False if the knob is for the deck's own filter.
+DJMT1.fxTurnLoopFilter = function (s, position) {
+    var at = DJMT1.fxFilterAt[s];
+    var g = DJMT1.fxFilterGroup(s);
+    var before = at.position;
+    at.position = position;
+    if (g !== at.group) {
+        at.group = g;
+        at.waits = true;
+    }
+    if (at.waits) {
+        var there = engine.getParameter(g, "super1");
+        if (Math.abs(position - there) > DJMT1.FX_FILTER_NEAR
+            && !((before - there) * (position - there) <= 0)) {
+            return true;
+        }
+        at.waits = false;
+    }
+    if (g === DJMT1.FX_SECTIONS[s].filter) {
+        return false;
+    }
+    DJMT1.fxLoopFilters[g] = s;
+    engine.setValue(g, "enabled", 1);
+    engine.setParameter(g, "super1", position);
+    return true;
+};
+
+// In the middle again: those that section s's knob has turned, or all.
+DJMT1.fxFreeLoops = function (s) {
+    for (var g in DJMT1.fxLoopFilters) {
+        if (s === undefined || DJMT1.fxLoopFilters[g] === s) {
+            engine.setParameter(g, "super1", 0.5);
+            delete DJMT1.fxLoopFilters[g];
+        }
+    }
+};
+
 // Follow unit k's choice control; false while it does not exist yet.
 DJMT1.connectFxChoice = function (s, k) {
     var c = DJMT1.FX_SECTIONS[s].knobChoice.controls[k];
@@ -1871,6 +1927,7 @@ DJMT1.connectFxChoice = function (s, k) {
         DJMT1.fxChoice[s][k] = Math.round(value);
         if (had && !DJMT1.fxHasFilter(s)) {
             DJMT1.fxTurnFilter(s, 0.5);
+            DJMT1.fxFreeLoops(s);
         }
     });
     if (!conn) {
@@ -1931,6 +1988,15 @@ DJMT1.initFxSections = function () {
         DJMT1.paintFx(s);
     }
     DJMT1.followFxChoices();
+    for (var i = 0; i < DJMT1.FX_SECTIONS.length; i++) {
+        DJMT1.fxFilterAt[i] = { group: DJMT1.FX_SECTIONS[i].filter, waits: false };
+    }
+    // Another Mixxx has no such switch.
+    DJMT1.hasLoopFilter = engine.makeConnection("[Wax]", "filter_loop", function (value) {
+        if (value === 0) {
+            DJMT1.fxFreeLoops();
+        }
+    }) !== undefined;
 };
 
 DJMT1.connectFxUnit = function (s, k) {
@@ -2008,6 +2074,9 @@ DJMT1.fxPressNextChain = function (s, value) {
 DJMT1.fxTurnMix = function (s, value) {
     var k = DJMT1.fxKnobKey(s);
     if (k === "filter") {
+        if (DJMT1.fxTurnLoopFilter(s, DJMT1.fxKnob(value))) {
+            return;
+        }
         DJMT1.fxTurnFilter(s, DJMT1.fxKnob(value));
         return;
     }

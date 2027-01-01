@@ -158,12 +158,12 @@ after.script.init("compare", false);
     if (at < one.length) {
         differ("the start", one, other);
     }
-    const expected = noTake ? ["connect [Wax],take"]
+    const expected = noTake ? ["connect [Wax],take", "connect [Wax],filter_loop"]
         : ["connect [Wax],take", "connect [Wax],throw", "connect [Wax],enabled"]
             .concat([1, 2, 3, 4, 5, 6, 7, 8].map((n) => "connect [Sampler" + n + "],wax_pad_lamp"))
             .concat([1, 2].map((n) => "set [Channel" + n + "],wax_mixer_fader -1"))
             .concat([1, 2].map((n) => "set [Channel" + n + "],wax_listen 0"))
-            .concat("get [Wax],take");
+            .concat("get [Wax],take", "connect [Wax],filter_loop");
     if (more.slice().sort().join() !== expected.slice().sort().join()) {
         console.log("FAIL the start: it should ask for\n    " + expected.join("\n    ") + "\n  more than before, and does so for\n    " + more.join("\n    "));
         process.exit(1);

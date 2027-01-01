@@ -52,6 +52,13 @@ is off. It has no soft takeover: the filter is where the knob is, from the
 first move on, and one that something has switched off is switched on by it.
 When no unit's knob turns the filter any more it goes back to the middle.
 
+With `filter_loop`, the group of the section's deck, and a Mixxx whose samplers
+take loops from a record (`banks.take`) and have a quick effect each: while the
+deck's buttons are the parts of a loop ([ChannelN],wax_parts_of) and the switch
+[Wax],filter_loop is on, the knob turns that loop's filter. Going from one to the
+other it has to come by where the filter was left. Switched off, no loop is
+filtered any more.
+
 Each entry names panel controls by id; their lights are read from the
 controls' base-layer outputs. The handlers are generated with names derived
 from `name` (see handler_names), and the profile binds the controls to them as
@@ -61,6 +68,8 @@ SPDX-License-Identifier: MIT
 """
 
 import json
+
+from . import banks
 
 
 def sections(profile):
@@ -116,6 +125,88 @@ def _knob_choice(section, units):
     return {"controls": controls, "keys": keys}
 
 
+def _loop_filter_js(p, table):
+    """The knob that can be for a loop's filter: what it does, what is asked at the start, as
+    that knob is turned, and as it is not for filters any more. All of it is added to what
+    there is without it."""
+    if not any("filterLoop" in t for t in table):
+        return [], [], [], []
+    functions = [
+        "// The filter that section s's knob turns: its deck's own, or that of the",
+        "// loop whose parts the deck's buttons are, if that is wanted.",
+        f"{p}.fxFilterGroup = function (s) {{",
+        f"    var d = {p}.FX_SECTIONS[s];",
+        f'    var n = {p}.hasLoopFilter && engine.getValue("[Wax]", "filter_loop") > 0',
+        '        ? engine.getValue(d.filterLoop, "wax_parts_of") : 0;',
+        '    return n > 0 ? "[QuickEffectRack1_[Sampler" + n + "]]" : d.filter;',
+        "};",
+        "",
+        "// A filter is where the knob is as long as the knob is for that one only.",
+        "// Coming from another one it has to come by where this one was left, or a",
+        "// step or three beside that. Here by section: the group, whether it waits,",
+        "// and where the knob is.",
+        f"{p}.fxFilterAt = [];",
+        f"{p}.FX_FILTER_NEAR = 0.03;",
+        "// The loops' filters that somebody has turned, and with which section's knob.",
+        f"{p}.fxLoopFilters = {{}};",
+        "// False if the knob is for the deck's own filter.",
+        f"{p}.fxTurnLoopFilter = function (s, position) {{",
+        f"    var at = {p}.fxFilterAt[s];",
+        f"    var g = {p}.fxFilterGroup(s);",
+        "    var before = at.position;",
+        "    at.position = position;",
+        "    if (g !== at.group) {",
+        "        at.group = g;",
+        "        at.waits = true;",
+        "    }",
+        "    if (at.waits) {",
+        '        var there = engine.getParameter(g, "super1");',
+        f"        if (Math.abs(position - there) > {p}.FX_FILTER_NEAR",
+        "            && !((before - there) * (position - there) <= 0)) {",
+        "            return true;",
+        "        }",
+        "        at.waits = false;",
+        "    }",
+        f"    if (g === {p}.FX_SECTIONS[s].filter) {{",
+        "        return false;",
+        "    }",
+        f"    {p}.fxLoopFilters[g] = s;",
+        '    engine.setValue(g, "enabled", 1);',
+        '    engine.setParameter(g, "super1", position);',
+        "    return true;",
+        "};",
+        "",
+        "// In the middle again: those that section s's knob has turned, or all.",
+        f"{p}.fxFreeLoops = function (s) {{",
+        f"    for (var g in {p}.fxLoopFilters) {{",
+        f"        if (s === undefined || {p}.fxLoopFilters[g] === s) {{",
+        '            engine.setParameter(g, "super1", 0.5);',
+        f"            delete {p}.fxLoopFilters[g];",
+        "        }",
+        "    }",
+        "};",
+        "",
+    ]
+    start = [
+        f"    for (var i = 0; i < {p}.FX_SECTIONS.length; i++) {{",
+        f"        {p}.fxFilterAt[i] = {{ group: {p}.FX_SECTIONS[i].filter, waits: false }};",
+        "    }",
+        "    // Another Mixxx has no such switch.",
+        f'    {p}.hasLoopFilter = engine.makeConnection("[Wax]", "filter_loop", function (value) {{',
+        "        if (value === 0) {",
+        f"            {p}.fxFreeLoops();",
+        "        }",
+        "    }) !== undefined;",
+    ]
+    turn = [
+        f"        if ({p}.fxTurnLoopFilter(s, {p}.fxKnob(value))) {{",
+        "            return;",
+        "        }",
+    ]
+    leave = [f"            {p}.fxFreeLoops(s);"]
+    return functions, start, turn, leave
+
+
 def _table(profile):
     controls = {c["id"]: c for c in profile.controls}
     table = []
@@ -138,6 +229,8 @@ def _table(profile):
             "knobKey": s.get("knob_key", "mix"),
             "knobChoice": _knob_choice(s, units),
             "filter": s.get("filter"),
+            **({"filterLoop": s["filter_loop"]}
+               if s.get("filter_loop") and banks.takes(profile) else {}),
             "selectLeds": [_led(controls, cid, name) for cid in s["select"]],
             "onLed": _led(controls, s["on"], name) if s.get("on") else None,
             "slotLeds": [_led(controls, cid, name) for cid in s["slots"]],
@@ -159,6 +252,7 @@ def generate(profile, prefix):
     if not table:
         return []
     p = prefix
+    loop_filter, loop_filter_start, loop_filter_turn, loop_filter_leave = _loop_filter_js(p, table)
     out = [
         "// ---------------------------------------------------------------",
         "// FX sections: each switches between effect units.",
@@ -230,6 +324,7 @@ def generate(profile, prefix):
         '    engine.setParameter(g, "super1", position);',
         "};",
         "",
+        *loop_filter,
         "// Follow unit k's choice control; false while it does not exist yet.",
         f"{p}.connectFxChoice = function (s, k) {{",
         f"    var c = {p}.FX_SECTIONS[s].knobChoice.controls[k];",
@@ -238,6 +333,7 @@ def generate(profile, prefix):
         f"        {p}.fxChoice[s][k] = Math.round(value);",
         f"        if (had && !{p}.fxHasFilter(s)) {{",
         f"            {p}.fxTurnFilter(s, 0.5);",
+        *loop_filter_leave,
         "        }",
         "    });",
         "    if (!conn) {",
@@ -298,6 +394,7 @@ def generate(profile, prefix):
         f"        {p}.paintFx(s);",
         "    }",
         f"    {p}.followFxChoices();",
+        *loop_filter_start,
         "};",
         "",
         f"{p}.connectFxUnit = function (s, k) {{",
@@ -375,6 +472,7 @@ def generate(profile, prefix):
         f"{p}.fxTurnMix = function (s, value) {{",
         f"    var k = {p}.fxKnobKey(s);",
         '    if (k === "filter") {',
+        *loop_filter_turn,
         f"        {p}.fxTurnFilter(s, {p}.fxKnob(value));",
         "        return;",
         "    }",

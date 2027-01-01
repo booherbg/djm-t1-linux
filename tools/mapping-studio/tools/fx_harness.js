@@ -239,6 +239,59 @@ engine.setValue(...C(2), 1);
 check("no knob of that deck turns the filter any more: it is off, not stuck",
     params[key(Q(1), "super1")] === 0.5);
 
+// While a deck's buttons are the parts of a loop its filter knob can be that loop's.
+const L = (n) => "[QuickEffectRack1_[Sampler" + n + "]]";
+const filterOf = (g) => params[key(g, "super1")];
+const partsOf = (n) => engine.setValue("[Channel1]", "wax_parts_of", n);
+[1, 2, 3, 4, 5, 6, 7, 8].forEach((n) => { params[key(L(n), "super1")] = 0.5; });
+engine.setValue(...C(1), 2);
+DJMT1.fx1Mix(0, 0, 64);
+partsOf(2);
+DJMT1.fx1Mix(0, 0, 30);
+check("unless that is switched on the knob is the deck's filter there too",
+    filterOf(Q(1)) === DJMT1.fxKnob(30) && filterOf(L(2)) === 0.5);
+DJMT1.fx1Mix(0, 0, 64);
+engine.setValue("[Wax]", "filter_loop", 1);
+DJMT1.fx1Mix(0, 0, 60);
+DJMT1.fx1Mix(0, 0, 20);
+check("switched on it is the filter of the loop whose parts they are",
+    filterOf(L(2)) === DJMT1.fxKnob(20) && get(L(2), "enabled") === 1);
+check("... and neither the deck's nor another loop's",
+    filterOf(Q(1)) === 0.5 && [1, 3, 4, 5, 6, 7, 8].every((n) => filterOf(L(n)) === 0.5));
+partsOf(0);
+DJMT1.fx1Mix(0, 0, 10);
+check("back at the loops it stays as it was left, and the deck's waits for the knob",
+    filterOf(L(2)) === DJMT1.fxKnob(20) && filterOf(Q(1)) === 0.5);
+DJMT1.fx1Mix(0, 0, 90);
+check("... until that has come by, however fast", filterOf(Q(1)) === DJMT1.fxKnob(90));
+DJMT1.fx1Mix(0, 0, 30);
+check("... and from then on it is where the knob is", filterOf(Q(1)) === DJMT1.fxKnob(30));
+partsOf(3);
+DJMT1.fx1Mix(0, 0, 40);
+check("another loop's waits for it too", filterOf(L(3)) === 0.5);
+DJMT1.fx1Mix(0, 0, 61);
+check("... and one step beside is there", filterOf(L(3)) === DJMT1.fxKnob(61));
+DJMT1.fx1Mix(0, 0, 110);
+partsOf(2);
+DJMT1.fx1Mix(0, 0, 19);
+check("the first one again, where it was left", filterOf(L(2)) === DJMT1.fxKnob(19)
+    && filterOf(L(3)) === DJMT1.fxKnob(110));
+engine.setValue(...C(3), 2);
+press("fx2Select1");
+DJMT1.fx2Mix(0, 0, 100);
+check("the other deck's knob has nothing to do with that",
+    filterOf(Q(2)) === DJMT1.fxKnob(100) && filterOf(L(2)) === DJMT1.fxKnob(19));
+engine.setValue("[Wax]", "filter_loop", 0);
+check("switched off every loop is as it was taken, and the decks' filters stay",
+    [1, 2, 3, 4, 5, 6, 7, 8].every((n) => filterOf(L(n)) === 0.5)
+    && filterOf(Q(1)) === DJMT1.fxKnob(30) && filterOf(Q(2)) === DJMT1.fxKnob(100));
+engine.setValue("[Wax]", "filter_loop", 1);
+DJMT1.fx1Mix(0, 0, 64);
+DJMT1.fx1Mix(0, 0, 80);
+engine.setValue(...C(1), 0);
+check("no knob of that deck turns a filter any more: the loop's is off too",
+    filterOf(L(2)) === 0.5 && filterOf(Q(1)) === 0.5);
+
 DJMT1.fxLedsOff();
 check("shutdown: every FX light off",
     [F1, F2].every((d) => d.selectLeds.concat([d.onLed], d.slotLeds)
