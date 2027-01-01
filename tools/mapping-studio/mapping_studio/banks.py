@@ -246,7 +246,10 @@ def generate(profile, prefix):
             f"        {prefix}.sliceHeld[i] = [];",
         ]),
         *([f"        {prefix}.padHeld[i] = [];",
-           f"        {prefix}.isSampler[i] = false;"] if take else []),
+           f"        {prefix}.letGoAt[i] = [];",
+           f"        {prefix}.sticks[i] = [];",
+           f"        {prefix}.isSampler[i] = false;",
+           f"        {prefix}.stays[i] = false;"] if take else []),
         f"        {prefix}.connectBank(i);",
         f"        {prefix}.paintBank(i);",
         "    }",
@@ -392,6 +395,11 @@ def generate(profile, prefix):
             f"    var d = {prefix}.BANKS[i];",
             f"    var count = {prefix}.beatHeard(d.group);",
             f"    {prefix}.paintCue(i);",
+            *([] if not take else [
+                f"    if ({prefix}.stays[i]) {{",
+                "        return true;    // these lights are the loops'",
+                "    }",
+            ]),
             "    if (count < 0) {",
             "        return false;",
             "    }",
@@ -536,35 +544,42 @@ def generate(profile, prefix):
     # One thin named function per button, because a Mixxx <key> can only name a
     # function, never call one with arguments.
     out.append("// Per-button entry points; a mapping <key> cannot pass arguments.")
+    args = "ch, ctrl, value, status" if wax else "ch, ctrl, value"
     for i, d in enumerate(decks):
         deck = d["deck"]
         for pad in range(len(d.get("hotcues") or [])):
             out += [
                 f"{prefix}.hotcue{deck}{pad + 1} = function (ch, ctrl, value, status) {{",
-                *_layer(take, prefix, i, "false"),
+                *_says(take, prefix, i, pad, False, False),
                 "    // A note-off is a release, whatever its velocity.",
                 f"    {prefix}.hotcuePress({i}, {pad}, (status & 0xF0) === 0x80 ? 0 : value);",
                 "};",
-                f"{prefix}.hotcue{deck}{pad + 1}Clear = function (ch, ctrl, value) {{",
-                *_layer(take, prefix, i, "false"),
+                f"{prefix}.hotcue{deck}{pad + 1}Clear = function ({args}) {{",
+                *_says(take, prefix, i, pad, False, True),
                 f"    {prefix}.hotcueClear({i}, {pad}, value);",
                 "};",
             ]
         for pad in range(len(d.get("sampler_buttons") or [])):
             out += [
                 f"{prefix}.sampler{deck}{pad + 1} = function (ch, ctrl, value, status) {{",
-                *_layer(take, prefix, i, "true"),
+                *_says(take, prefix, i, pad, True, False),
                 "    // A note-off is a release, whatever its velocity.",
                 f"    {prefix}.samplerPress({i}, {pad}, (status & 0xF0) === 0x80 ? 0 : value);",
                 "};",
-                f"{prefix}.sampler{deck}{pad + 1}Eject = function (ch, ctrl, value) {{",
-                *_layer(take, prefix, i, "true"),
+                f"{prefix}.sampler{deck}{pad + 1}Eject = function ({args}) {{",
+                *_says(take, prefix, i, pad, True, True),
                 f"    {prefix}.samplerEject({i}, {pad}, value);",
                 "};",
             ]
         out += [
             f"{prefix}.bank{deck} = function (ch, ctrl, value) {{",
             *_layer(take, prefix, i, "false"),
+            *([] if not take else [
+                f"    if ({prefix}.stays[{i}]) {{",
+                f"        {prefix}.toggleSamplerHold({i}, value);",
+                "        return;",
+                "    }",
+            ]),
             f"    {prefix}.toggleBank({i}, value);",
             "};",
             f"{prefix}.samplerHold{deck} = function (ch, ctrl, value) {{",
@@ -609,7 +624,17 @@ def generate(profile, prefix):
 
 def _layer(take, prefix, i, is_sampler):
     """The line for a button's message that says which of SELECT's two layers the mixer is at."""
-    return [f"    {prefix}.isSampler[{i}] = {is_sampler};"] if take else []
+    return [f"    {prefix}.at({i}, {is_sampler});"] if take else []
+
+
+def _says(take, prefix, i, pad, is_sampler, is_shift):
+    """The same for the four buttons, which may be done with their message then (padSays)."""
+    if not take:
+        return []
+    js = {True: "true", False: "false"}
+    return [f"    if ({prefix}.padSays({i}, {pad}, {js[is_sampler]}, {js[is_shift]}, value, status)) {{",
+            "        return;",
+            "    }"]
 
 
 def _let_go(profile, prefix, indent, pad="pad"):
@@ -733,7 +758,7 @@ _WAX_SAMPLERS_JS = """
 @TAKE@    } else if (@P@.takes() && (!@P@.samplerHold[i] || @P@.isPart(i) || @P@.isListening()
 @TAKE@            || !(engine.getValue(s, "track_loaded") > 0))) {
 @TAKE@        // With ACTIVE lit a full one sounds for as long as it is held, as below.
-@TAKE@        @P@.padPress(i, pad);
+@TAKE@        @P@.padPress(i, pad, "wax_pad");
     } else if (@P@.isComing(i, s)) {
         return;
     } else if (!(engine.getValue(s, "track_loaded") > 0)) {
@@ -781,8 +806,7 @@ _WAX_SAMPLERS_JS = """
         return;
     }
 @TAKE@    if (@P@.takes()) {
-@TAKE@        engine.setValue(s, "wax_pad_clear", 1);
-@TAKE@        engine.setValue(s, "wax_pad_clear", 0);
+@TAKE@        @P@.padPress(i, pad, "wax_pad_shift");      // it is held until the sampler is empty
 @TAKE@        return;
 @TAKE@    }
     if (@P@.isComing(i, s)) {
@@ -926,9 +950,12 @@ _TAKE_JS = """\
 // same as a press: it is only told that a button is pressed, and that it is let go of, and it says
 // what the light shows. Switched off, or in a Mixxx that does not have it, the buttons do what is
 // said above.
+//
+// With SHIFT a button stops what plays. What does not play has to be held for 0.8 s to be gone, and
+// held once more it is back: that is Mixxx's doing too.
 @P@.hasTake = false;    // whether this Mixxx has it
 @P@.isTaking = false;   // whether it is switched on
-@P@.padHeld = [];       // per deck: the buttons that Mixxx has been told are down
+@P@.padHeld = [];       // per deck: the buttons that Mixxx has been told are down, and as what
 
 @P@.takes = function () {
     return @P@.isTaking;
@@ -957,15 +984,33 @@ _TAKE_JS = """\
     @P@.isTaking = on;
     // From now on the lights are Mixxx's, or the mapping's again.
     for (var i = 0; i < @P@.BANKS.length; i++) {
+        @P@.stay(i, false);
         @P@.followThrow(i, engine.getValue(@P@.BANKS[i].group, "wax_throwing"));
     }
 };
 
 // Held, a button leads to the parts of its loop: the deck's four stand for its drums, its bass, its
 // vocals and the rest from then on, and for as long as [ChannelN],wax_parts_of is not 0. That is
-// Mixxx's doing as well. ACTIVE leads back, and so does SELECT, when it leads away from there. The
-// mixer does not say which layer SELECT leads to, but every other message of these buttons does.
-@P@.isSampler = [];     // per deck: whether it is the samplers'
+// Mixxx's doing as well. ACTIVE leads back to the loops, and so does SELECT. But with SELECT the mixer
+// goes to its hot cues, by itself, and nobody can tell it not to. So its messages from there are the
+// loops' from then on, and the lights of there too, until SELECT brings it back to the samplers. The
+// mixer does not say which of the two it is at, but every message of these buttons does.
+@P@.isSampler = [];     // per deck: whether the mixer is at the samplers
+@P@.stays = [];         // ... whether it is not, and its buttons are the loops' still
+
+@P@.at = function (i, isSampler) {
+    @P@.isSampler[i] = isSampler;
+    if (isSampler) {
+        @P@.stay(i, false);
+    }
+};
+
+@P@.stay = function (i, on) {
+    if (on !== @P@.stays[i]) {
+        @P@.stays[i] = on;
+        @P@.paintBank(i);
+    }
+};
 
 // Whether the deck's four stand for the parts of a loop.
 @P@.isPart = function (i) {
@@ -983,16 +1028,55 @@ _TAKE_JS = """\
     if (value === 0) {
         return;
     }
-    if (@P@.isSampler[i] && @P@.isPart(i)) {
+    var leaves = @P@.isPart(i) && (@P@.isSampler[i] || @P@.stays[i]);
+    if (leaves) {
         @P@.leaveParts(i, value);
     }
     @P@.isSampler[i] = !@P@.isSampler[i];
+    @P@.stay(i, leaves && !@P@.isSampler[i]);
+};
+
+// A button that sticks is pressed twice with one finger: again 4 to 44 ms after it was let go of, as
+// measured on an evening of playing, when nobody's finger was faster than 63 ms.
+@P@.stickyMs = 50;
+@P@.letGoAt = [];       // per deck: when each button was
+@P@.sticks = [];        // ... and those that are down for that reason, which is nobody's press
+
+// Every message of the four buttons comes by here first. Returns whether there is nothing left to do:
+// it was no press, or it was the loops' though the mixer is at its hot cues.
+@P@.padSays = function (i, pad, isSampler, isShift, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    @P@.at(i, isSampler);
+    if (!@P@.takes()) {
+        return false;
+    }
+    var now = Date.now();
+    var sticks = down ? now - @P@.letGoAt[i][pad] < @P@.stickyMs : @P@.sticks[i][pad];
+    @P@.sticks[i][pad] = down && sticks;
+    if (!down) {
+        @P@.letGoAt[i][pad] = now;
+    }
+    if (sticks) {
+        return true;
+    }
+    if (isSampler || !@P@.stays[i]) {
+        return false;
+    }
+    if (isShift) {
+        @P@.samplerEject(i, pad, down ? value : 0);
+    } else {
+        @P@.samplerPress(i, pad, down ? value : 0);
+    }
+    return true;
 };
 
 @P@.followLamp = function (i, pad, on) {
     if (@P@.takes() && @P@.secondMode === "sampler") {
         var d = @P@.BANKS[i];
         midi.sendShortMsg(0x90 | d.channel, d.samplerPads[pad], on > 0 ? 0x7F : 0x00);
+        if (@P@.stays[i]) {
+            midi.sendShortMsg(0x90 | d.channel, d.hotcues[pad], on > 0 ? 0x7F : 0x00);
+        }
     }
 };
 
@@ -1011,19 +1095,21 @@ _TAKE_JS = """\
     return (@P@.phonesHeld[0] || @P@.phonesHeld[1]) && engine.getValue("[Wax]", "listen") > 0;
 };
 
-@P@.padPress = function (i, pad) {
+// As "wax_pad", or with SHIFT as "wax_pad_shift".
+@P@.padPress = function (i, pad, as) {
     // Should its last release have got lost, Mixxx would take it to be down still.
     @P@.padRelease(i, pad);
-    @P@.padHeld[i][pad] = true;
-    engine.setValue(@P@.BANKS[i].samplers[pad], "wax_pad", 1);
+    @P@.padHeld[i][pad] = as;
+    engine.setValue(@P@.BANKS[i].samplers[pad], as, 1);
 };
 
-// Whatever ACTIVE and the switch say by now: the sampler that was told of the press is told of the
-// release.
+// Whatever SHIFT, ACTIVE and the switch say by now: the sampler that was told of the press is told of
+// the release.
 @P@.padRelease = function (i, pad) {
-    if (@P@.padHeld[i][pad]) {
-        @P@.padHeld[i][pad] = false;
-        engine.setValue(@P@.BANKS[i].samplers[pad], "wax_pad", 0);
+    var as = @P@.padHeld[i][pad];
+    if (as) {
+        @P@.padHeld[i][pad] = "";
+        engine.setValue(@P@.BANKS[i].samplers[pad], as, 0);
     }
 };
 
@@ -1070,6 +1156,7 @@ _SECOND_MODE_JS = """
     @P@.endRolls();
     @P@.secondMode = mode;
     for (var i = 0; i < @P@.BANKS.length; i++) {
+@TAKE@        @P@.stays[i] = false;
         @P@.paintBank(i);
     }
 };
@@ -1129,12 +1216,18 @@ _SECOND_MODE_JS = """
 @BLINK@
         }
         midi.sendShortMsg(status, d.samplerPads[p], lit ? 0x7F : 0x00);
+@TAKE@        if (@P@.stays[i]) {
+@TAKE@            midi.sendShortMsg(status, d.hotcues[p], lit ? 0x7F : 0x00);
+@TAKE@        }
     }
     if (d.samplerModeLed !== null) {
         var on = (mode === "cueloop") ? @P@.bank[i] > 0
             : (mode === "looproll") ? @P@.rollSet[i] > 0
             : @P@.samplerHold[i];
         midi.sendShortMsg(status, d.samplerModeLed, on ? 0x7F : 0x00);
+@TAKE@        if (@P@.stays[i] && d.bankLed !== null) {
+@TAKE@            midi.sendShortMsg(status, d.bankLed, on ? 0x7F : 0x00);
+@TAKE@        }
     }
 };
 
@@ -1349,12 +1442,15 @@ def thru_wax(profile, prefix, group, what, lines):
 def sampler_volume(profile, prefix, target, call):
     """Lines for a function in SAMPLER mode that is about the samplers' volume as long as the
     buttons are the samplers' (`sampler_volume` in the target). CALL is what it does, {i} the
-    deck. SHIFT + push (samplerTurnBack) on thru stays what it is for the record."""
-    if not (target.get("sampler_volume") and profile.data.get("thru_wax")):
+    deck. SHIFT + push (samplerTurnBack) on thru stays what it is for the record. In hot cue
+    mode `sampler_volume` is "stays": only while those buttons are the loops' there too."""
+    wanted = target.get("sampler_volume")
+    if not (wanted and profile.data.get("thru_wax")) or (wanted == "stays" and not _takes(profile)):
         return []
     i = next(n for n, d in enumerate(_decks(profile)) if d["group"] == target["group"])
     thru = f' && !{prefix}.onThru("{target["group"]}")' if "TurnBack" in call else ""
-    return [f'    if ({prefix}.secondMode === "sampler"{thru}) {{',
+    when = f"{prefix}.stays[{i}]" if wanted == "stays" else f'{prefix}.secondMode === "sampler"'
+    return [f"    if ({when}{thru}) {{",
             f"        {prefix}.{call.format(i=i)};",
             "        return;",
             "    }"]

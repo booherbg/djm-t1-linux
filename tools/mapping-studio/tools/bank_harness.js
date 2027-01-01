@@ -101,9 +101,12 @@ const midi = {
 };
 const console_ = { log() {}, warn() {} };
 
+// Every message comes so much later than the one before, ms: as fast as a finger is, and no faster.
+const clock = { now: 1e12, step: 70 };
+const Date_ = { now: () => (clock.now += clock.step) };
 const src = fs.readFileSync(path, "utf8");
-const load = () => new Function("engine", "midi", "console", src + "\nreturn DJMT1;")(
-    engine, midi, console_);
+const load = () => new Function("engine", "midi", "console", "Date", src + "\nreturn DJMT1;")(
+    engine, midi, console_, Date_);
 const DJMT1 = load();
 
 let checks = 0;
@@ -989,17 +992,21 @@ if (DJMT1.wax && !noTake) {
         eight.forEach((b) => set(b.s, sampler));
         check("pads take: one that is " + what + " says that it is pressed, and that it is let go of",
             eight.every((b) => did(() => b.pad(127)) === b.s + "wax_pad1" && did(() => b.pad(0)) === b.s + "wax_pad0"));
-        check("... SHIFT + button that it is to be emptied", eight.every((b) =>
-            did(() => { b.padShift(127); b.padShift(0); }) === b.s + "wax_pad_clear1," + b.s + "wax_pad_clear0"));
+        check("... SHIFT + button as well, for that is held until it is empty", eight.every((b) =>
+            did(() => b.padShift(127)) === b.s + "wax_pad_shift1" && did(() => b.padShift(0)) === b.s + "wax_pad_shift0"));
     }
     eight.forEach((b) => set(b.s, nothingIn));
     thru(1);
     set(G, { wax_throwing: 2 });
+    const tapShift = (b) => { b.padShift(127); b.padShift(0); };
+    const shiftTold = (b) => b.s + "wax_pad_shift1," + b.s + "wax_pad_shift0";
     check("... one that a loop is on its way to, too", did(() => tap(b2)) === b2.s + "wax_pad1," + b2.s + "wax_pad0"
-        && did(() => b2.padShift(127)) === b2.s + "wax_pad_clear1," + b2.s + "wax_pad_clear0");
+        && did(() => tapShift(b2)) === shiftTold(b2));
     set(G, { wax_throwing: 0 });
-    check("... SHIFT let go of before the button is no other press", did(() => { b2.padShift(127); b2.pad(0); })
-        === b2.s + "wax_pad_clear1," + b2.s + "wax_pad_clear0");
+    check("... SHIFT let go of before the button is no other press, and ends with it", did(() => { b2.padShift(127); b2.pad(0); })
+        === shiftTold(b2));
+    check("... SHIFT pressed while it is held changes nothing until the next press", did(() => { b2.pad(127); b2.padShift(0); })
+        === b2.s + "wax_pad1," + b2.s + "wax_pad0");
     check("... two at once are two", did(() => { b1.pad(127); b3.pad(127); b1.pad(0); b3.pad(0); })
         === b1.s + "wax_pad1," + b3.s + "wax_pad1," + b1.s + "wax_pad0," + b3.s + "wax_pad0");
     b1.pad(127);
@@ -1025,12 +1032,14 @@ if (DJMT1.wax && !noTake) {
         ["when pads do not take any more, after SELECT", () => set("[Wax]", { enabled: 0 }), "cue", () => set("[Wax]", { enabled: 1 })],
         ["when thru is off", () => thru(0), "cue", () => thru(1)],
     ]) {
-        b2.pad(127);
-        meanwhile();
-        const said = did(() => { b2[letGo](0); b2[letGo](0); });
-        after();
-        set(b2.s, nothingIn);
-        check("... let go of " + how + ": the sampler that was told of the press is told, and once (" + said + ")", said === b2.s + "wax_pad0");
+        for (const [press, name] of [["pad", "wax_pad"], ["padShift", "wax_pad_shift"]]) {
+            b2[press](127);
+            meanwhile();
+            const said = did(() => { b2[letGo](0); b2[letGo](0); });
+            after();
+            set(b2.s, nothingIn);
+            check("... " + press + " let go of " + how + ": the sampler that was told of the press is told, and once (" + said + ")", said === b2.s + name + "0");
+        }
     }
     b2.pad(127);
     check("... a note-off lets go of it, whatever its velocity", did(() => b2.pad(0x40, 0x80)) === b2.s + "wax_pad0");
@@ -1071,7 +1080,7 @@ if (DJMT1.wax && !noTake) {
     check("... and letting go of it does not stop what has come", did(() => b1.pad(0)) === b1.s + "wax_pad0");
     check("... from then on it sounds while it is held", did(() => b1.pad(127)) === b1.s + "cue_gotoandplay1");
     b1.pad(0);
-    check("... SHIFT + button empties it", did(() => { b2.padShift(127); b2.padShift(0); }) === b2.s + "wax_pad_clear1," + b2.s + "wax_pad_clear0");
+    check("... SHIFT + button is what it is without ACTIVE", did(() => tapShift(b2)) === shiftTold(b2));
     set(b2.s, { wax_pad_lamp: 1 });
     const lampOn = b2.light();
     set(b2.s, { wax_pad_lamp: 0 });
@@ -1094,25 +1103,120 @@ if (DJMT1.wax && !noTake) {
     check("the parts of a loop are open: the buttons say that they are pressed, and let go of", did(() => tap(b3)) === b3.s + "wax_pad1," + b3.s + "wax_pad0");
     check("... SELECT leads back", did(() => select("A")) === back && parts(G) === 0);
     check("... and the other deck's stay open", parts(GB) === 6);
+    select("A");
+    select("A");        // the mixer is at its hot cues, and so are the buttons
     set(G, { wax_parts_of: 2 });
     check("... opened on the screen while the mixer's are hot cues, they stay open as SELECT leads to them", did(() => select("A")) === "" && parts(G) === 2);
     check("... and once more leads back", did(() => select("A")) === back);
+    select("A");
     set(G, { wax_parts_of: 2 });
     b1.pad(0);
     check("... which of the two the mixer is at, each of its messages says: the samplers", did(() => select("A")) === back);
+    const atHotCues = () => { tap(b1); select("A"); };      // for it says so: one of the samplers' first
+    atHotCues();
     set(G, { wax_parts_of: 2 });
-    tap(b1);
     b1.cue(0);
     check("... the hot cues", did(() => select("A")) === "");
     b1.cueShift(0);
     check("... also with SHIFT", did(() => select("A")) === "");
     b1.padShift(0);
     check("... the samplers with SHIFT", did(() => select("A")) === back);
+    atHotCues();
     DJMT1.bankA(0, A.bankLed, 0);
     set(G, { wax_parts_of: 2 });
     check("... and by ACTIVE, the hot cues", did(() => select("A")) === "");
     DJMT1.samplerHoldA(0, A.samplerModeLed, 0);
     check("... and the samplers", did(() => select("A")) === back);
+    tap(b1);
+
+    // It leads to where they came from, the loops, and not past them to the hot cues. But the mixer
+    // goes there by itself, and nobody can tell it not to. So from then on what it says from there is
+    // about the loops, until SELECT brings it back to them.
+    const openedAndLeft = () => { tap(b1); set(G, { wax_parts_of: 2 }); select("A"); };
+    const cueTap = (b) => { b.cue(127); b.cue(0); };
+    const told = (b) => b.s + "wax_pad1," + b.s + "wax_pad0";
+    const light = (on) => (on ? 0x7F : 0);
+    eight.forEach((b) => set(b.s, aLoop));
+    thru(1);
+    set(G, { wax_count: 3 });
+    openedAndLeft();
+    check("SELECT out of the parts is back at the loops, though the mixer is at its hot cues: a press is the loop's", did(() => cueTap(b2)) === told(b2));
+    check("... SHIFT + button too", did(() => { b2.cueShift(127); b2.cueShift(0); }) === shiftTold(b2));
+    check("... ACTIVE is theirs", did(() => { DJMT1.bankA(0, A.bankLed, 127); DJMT1.bankA(0, A.bankLed, 0); }) === "" && DJMT1.samplerHold[0] === true && DJMT1.bank[0] === 0
+        && leds[A.bankLed] === 0x7F);
+    DJMT1.bankA(0, A.bankLed, 127);
+    check("... and off", DJMT1.samplerHold[0] === false && leds[A.bankLed] === 0);
+    check("... SHIFT + AUTO LOOP is how loud they are", did(() => DJMT1.auto_loop_a_shift(0, 73, 1, 0xB0, G)) !== ""
+        && writes.map((w) => w[0] + w[1]).join() === A.samplers.map((s) => s + "pregain").join());
+    thru(0);
+    check("... and its push as loud as they were", did(() => DJMT1.auto_loop_a_push_shift(0, 85, 127, 0x90, G)) === A.samplers.map((s) => s + "pregain1").join());
+    thru(1);
+    check("... the other deck's are its own", did(() => cueTap(ofB[1])) === GB + "wax_count_set2");
+    for (const on of [1, 0]) {
+        ofA.forEach((b) => set(b.s, { wax_pad_lamp: on }));
+        check("... the lights that one sees are the loops' as well, " + (on ? "on" : "off"), A.hotcues.every((note) => leds[note] === light(on)) && ofA.every((b) => b.light() === light(on)));
+    }
+    check("... and not the record's beat", painted(() => { set(G, { wax_count: 1 }); set(G, { wax_count: 4 }); }) === (A.cueLed === null ? "" : String(A.cueLed)));
+    set(G, { wax_parts_of: 2 });
+    check("... one that is held there opens its parts again, and SELECT leads back again", did(() => select("A")) === back);
+    check("... with that the mixer is at the samplers': they are the loops'", did(() => tap(b2)) === told(b2));
+    check("... and the other lights are the beat's again", A.hotcues.every((note, n) => leds[note] === light(n === 3)));
+    check("... the next one leads to the hot cues", did(() => { select("A"); cueTap(b2); }) === G + "wax_count_set2");
+    openedAndLeft();
+    check("SELECT twice: still the loops, and the mixer is at them too", did(() => select("A")) === "" && did(() => tap(b2)) === told(b2)
+        && A.hotcues.every((note, n) => leds[note] === light(n === 3)));
+    check("... and three times: the hot cues", did(() => { select("A"); cueTap(b2); }) === G + "wax_count_set2");
+    openedAndLeft();
+    b1.pad(127);
+    b1.pad(0);
+    check("... a message of the samplers' says that it is there again, whatever has been missed", did(() => { select("A"); cueTap(b2); }) === G + "wax_count_set2");
+    openedAndLeft();
+    b2.cue(127);
+    check("... what is pressed there and let go of elsewhere is let go of", did(() => { select("A"); b2.pad(0); }) === b2.s + "wax_pad0");
+    for (const [what, off, on] of [
+        ["for cue loops", () => set(SKIN, { pad_mode: 1 }), () => set(SKIN, { pad_mode: 0 })],
+        ["for samples only", () => set("[Wax]", { take: 0 }), () => set("[Wax]", { take: 1 })],
+    ]) {
+        openedAndLeft();
+        off();
+        check("... switched to " + what + " meanwhile: the hot cues are the hot cues", did(() => cueTap(b2)) === G + "wax_count_set2"
+            && A.hotcues.every((note, n) => leds[note] === light(n === 3)));
+        on();
+        check("... and back: they still are", did(() => cueTap(b2)) === G + "wax_count_set2");
+    }
+    thru(0);
+    tap(b1);
+
+    // A button that sticks is pressed twice, with one finger: the second one came 4 to 44 ms after the
+    // first was let go of. Nobody's finger was faster than 63.
+    const at = (ms, fn) => { clock.step = 0; clock.now += ms; fn(); clock.step = 70; };
+    const sticky = (gap, second = "pad", b = b2) => did(() => {
+        at(500, () => b.pad(127));
+        at(90, () => b.pad(0));
+        at(gap, () => b[second](127));
+        at(70, () => b[second](0));
+    });
+    check("a button that sticks is one press", sticky(4) === told(b2) && sticky(44) === told(b2));
+    check("... as fast as a finger is it is two", sticky(63) === told(b2) + "," + told(b2));
+    check("... also if SHIFT has come in between, or SELECT", sticky(20, "padShift") === told(b2) && sticky(20, "cue") === told(b2) && sticky(20, "cueShift") === told(b2));
+    b2.pad(127); b2.pad(0);
+    check("... three times as well", did(() => {
+        at(500, () => b2.pad(127)); at(90, () => b2.pad(0));
+        at(10, () => b2.pad(127)); at(5, () => b2.pad(0));
+        at(40, () => b2.pad(127)); at(60, () => b2.pad(0));
+    }) === told(b2));
+    check("... two buttons are two", did(() => {
+        at(500, () => b2.pad(127)); at(90, () => b2.pad(0));
+        at(10, () => b3.pad(127)); at(60, () => b3.pad(0));
+        at(10, () => ofB[1].pad(127)); at(60, () => ofB[1].pad(0));
+    }) === [b2, b3, ofB[1]].map(told).join());
+    check("... and the next press is one", did(() => tap(b2)) === told(b2));
+    thru(1);
+    check("... so it is for the hot cues", did(() => {
+        at(500, () => b2.cue(127)); at(90, () => b2.cue(0));
+        at(30, () => b2.cue(127)); at(60, () => b2.cue(0));
+    }) === G + "wax_count_set2");
+    thru(0);
     tap(b1);
 
     set(G, { wax_parts_of: 3 });
@@ -1123,7 +1227,7 @@ if (DJMT1.wax && !noTake) {
     check("... after that it is ACTIVE again", DJMT1.samplerHold[0] === true && holdLight() === 0x7F);
     set(G, { wax_parts_of: 3 });
     check("... lit, the buttons are the parts' all the same", did(() => tap(b2)) === b2.s + "wax_pad1," + b2.s + "wax_pad0"
-        && did(() => { b2.padShift(127); b2.padShift(0); }) === b2.s + "wax_pad_clear1," + b2.s + "wax_pad_clear0");
+        && did(() => tapShift(b2)) === shiftTold(b2));
     check("... and lit it stays as it leads back", did(active) === back && DJMT1.samplerHold[0] === true && holdLight() === 0x7F);
     check("... back there a loop sounds while its button is held", did(() => b2.pad(127)) === b2.s + "cue_gotoandplay1");
     set(G, { wax_parts_of: 3 });

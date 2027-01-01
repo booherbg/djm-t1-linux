@@ -577,7 +577,7 @@ class TestPadsThatTake(unittest.TestCase):
                            "tools", "compare_harness.js")
     # What such a script says, and no other one does.
     WORDS = ("wax_pad", "wax_mixer", '"take"', "takes()", "hasTake", "wax_parts_of", "selectPress",
-             "wax_listen")
+             "wax_listen", "wax_pad_shift", "padSays", ".stays[", "stickyMs")
 
     def scripts(self):
         """Without them and with them, and the mapping."""
@@ -634,6 +634,14 @@ class TestPadsThatTake(unittest.TestCase):
         # With SHIFT it is the crossfader's.
         self.assertFalse({("0x90", "0x59"), ("0x90", "0x5A")} & set(bound))
 
+    def test_whether_shift_is_on_is_told_to_mixxx(self):
+        # The bridge says so, on a channel that the mixer does not use, and no script is needed.
+        root = ET.fromstring(self.scripts()[2])
+        said = [c for c in root.findall(".//controls/control") if c.findtext("key") == "shift"]
+        self.assertEqual([(c.findtext("group"), c.findtext("status"), c.findtext("midino")) for c in said],
+                         [("[Wax]", "0x9F", "0x7F"), ("[Wax]", "0x8F", "0x7F")])
+        self.assertTrue(all(c.find("options/normal") is not None for c in said))
+
     def test_the_headphone_cue_is_told_to_the_script(self):
         # Without them too, and then it only goes on and off in Mixxx, as before.
         before, after, xml = self.scripts()
@@ -659,7 +667,8 @@ class TestPadsThatTake(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         # The table belongs to its point of the list, so it is indented like that.
         self.assertIn("\n\n  | The sampler | a press | SHIFT + press |\n  |---|---|---|\n", r.stdout)
-        self.assertIn("\n  | is ready | starts on the next 1 | empties it |\n", r.stdout)
+        self.assertIn("\n  | is ready | starts on the next 1 | held for 0.8 s: empties it |\n", r.stdout)
+        self.assertIn("\n  | SELECT, ACTIVE, or a touch on the loop's name | back to the loops |\n", r.stdout)
         self.assertIn("| SHIFT + ACTIVE A | `NOTE 107` | `downbeatA` (script) |", r.stdout)
         self.assertNotIn("- SHIFT + ACTIVE A (`NOTE 107`)", r.stdout)
         self.assertIn("\n  | held for longer | the part is off (or on) until it is let go of |\n", r.stdout)

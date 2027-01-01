@@ -3,7 +3,7 @@
 //
 // Controller: DJM-T1_Custom
 // Layer:      base
-// Generated:  2026-12-31
+// Generated:  2027-01-01
 
 var DJMT1 = {};
 
@@ -195,7 +195,10 @@ DJMT1.initBanks = function () {
         DJMT1.samplerHeld[i] = [];
         DJMT1.sliceHeld[i] = [];
         DJMT1.padHeld[i] = [];
+        DJMT1.letGoAt[i] = [];
+        DJMT1.sticks[i] = [];
         DJMT1.isSampler[i] = false;
+        DJMT1.stays[i] = false;
         DJMT1.connectBank(i);
         DJMT1.paintBank(i);
     }
@@ -328,6 +331,9 @@ DJMT1.paintCount = function (i) {
     var d = DJMT1.BANKS[i];
     var count = DJMT1.beatHeard(d.group);
     DJMT1.paintCue(i);
+    if (DJMT1.stays[i]) {
+        return true;    // these lights are the loops'
+    }
     if (count < 0) {
         return false;
     }
@@ -563,7 +569,7 @@ DJMT1.samplerPlay = function (i, pad, value) {
     } else if (DJMT1.takes() && (!DJMT1.samplerHold[i] || DJMT1.isPart(i) || DJMT1.isListening()
             || !(engine.getValue(s, "track_loaded") > 0))) {
         // With ACTIVE lit a full one sounds for as long as it is held, as below.
-        DJMT1.padPress(i, pad);
+        DJMT1.padPress(i, pad, "wax_pad");
     } else if (DJMT1.isComing(i, s)) {
         return;
     } else if (!(engine.getValue(s, "track_loaded") > 0)) {
@@ -611,8 +617,7 @@ DJMT1.samplerEjectSlot = function (i, pad, value) {
         return;
     }
     if (DJMT1.takes()) {
-        engine.setValue(s, "wax_pad_clear", 1);
-        engine.setValue(s, "wax_pad_clear", 0);
+        DJMT1.padPress(i, pad, "wax_pad_shift");      // it is held until the sampler is empty
         return;
     }
     if (DJMT1.isComing(i, s)) {
@@ -753,9 +758,12 @@ DJMT1.mixerLevel = function (i) {
 // same as a press: it is only told that a button is pressed, and that it is let go of, and it says
 // what the light shows. Switched off, or in a Mixxx that does not have it, the buttons do what is
 // said above.
+//
+// With SHIFT a button stops what plays. What does not play has to be held for 0.8 s to be gone, and
+// held once more it is back: that is Mixxx's doing too.
 DJMT1.hasTake = false;    // whether this Mixxx has it
 DJMT1.isTaking = false;   // whether it is switched on
-DJMT1.padHeld = [];       // per deck: the buttons that Mixxx has been told are down
+DJMT1.padHeld = [];       // per deck: the buttons that Mixxx has been told are down, and as what
 
 DJMT1.takes = function () {
     return DJMT1.isTaking;
@@ -784,15 +792,33 @@ DJMT1.takeSwitched = function () {
     DJMT1.isTaking = on;
     // From now on the lights are Mixxx's, or the mapping's again.
     for (var i = 0; i < DJMT1.BANKS.length; i++) {
+        DJMT1.stay(i, false);
         DJMT1.followThrow(i, engine.getValue(DJMT1.BANKS[i].group, "wax_throwing"));
     }
 };
 
 // Held, a button leads to the parts of its loop: the deck's four stand for its drums, its bass, its
 // vocals and the rest from then on, and for as long as [ChannelN],wax_parts_of is not 0. That is
-// Mixxx's doing as well. ACTIVE leads back, and so does SELECT, when it leads away from there. The
-// mixer does not say which layer SELECT leads to, but every other message of these buttons does.
-DJMT1.isSampler = [];     // per deck: whether it is the samplers'
+// Mixxx's doing as well. ACTIVE leads back to the loops, and so does SELECT. But with SELECT the mixer
+// goes to its hot cues, by itself, and nobody can tell it not to. So its messages from there are the
+// loops' from then on, and the lights of there too, until SELECT brings it back to the samplers. The
+// mixer does not say which of the two it is at, but every message of these buttons does.
+DJMT1.isSampler = [];     // per deck: whether the mixer is at the samplers
+DJMT1.stays = [];         // ... whether it is not, and its buttons are the loops' still
+
+DJMT1.at = function (i, isSampler) {
+    DJMT1.isSampler[i] = isSampler;
+    if (isSampler) {
+        DJMT1.stay(i, false);
+    }
+};
+
+DJMT1.stay = function (i, on) {
+    if (on !== DJMT1.stays[i]) {
+        DJMT1.stays[i] = on;
+        DJMT1.paintBank(i);
+    }
+};
 
 // Whether the deck's four stand for the parts of a loop.
 DJMT1.isPart = function (i) {
@@ -810,16 +836,55 @@ DJMT1.selectPress = function (i, value) {
     if (value === 0) {
         return;
     }
-    if (DJMT1.isSampler[i] && DJMT1.isPart(i)) {
+    var leaves = DJMT1.isPart(i) && (DJMT1.isSampler[i] || DJMT1.stays[i]);
+    if (leaves) {
         DJMT1.leaveParts(i, value);
     }
     DJMT1.isSampler[i] = !DJMT1.isSampler[i];
+    DJMT1.stay(i, leaves && !DJMT1.isSampler[i]);
+};
+
+// A button that sticks is pressed twice with one finger: again 4 to 44 ms after it was let go of, as
+// measured on an evening of playing, when nobody's finger was faster than 63 ms.
+DJMT1.stickyMs = 50;
+DJMT1.letGoAt = [];       // per deck: when each button was
+DJMT1.sticks = [];        // ... and those that are down for that reason, which is nobody's press
+
+// Every message of the four buttons comes by here first. Returns whether there is nothing left to do:
+// it was no press, or it was the loops' though the mixer is at its hot cues.
+DJMT1.padSays = function (i, pad, isSampler, isShift, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    DJMT1.at(i, isSampler);
+    if (!DJMT1.takes()) {
+        return false;
+    }
+    var now = Date.now();
+    var sticks = down ? now - DJMT1.letGoAt[i][pad] < DJMT1.stickyMs : DJMT1.sticks[i][pad];
+    DJMT1.sticks[i][pad] = down && sticks;
+    if (!down) {
+        DJMT1.letGoAt[i][pad] = now;
+    }
+    if (sticks) {
+        return true;
+    }
+    if (isSampler || !DJMT1.stays[i]) {
+        return false;
+    }
+    if (isShift) {
+        DJMT1.samplerEject(i, pad, down ? value : 0);
+    } else {
+        DJMT1.samplerPress(i, pad, down ? value : 0);
+    }
+    return true;
 };
 
 DJMT1.followLamp = function (i, pad, on) {
     if (DJMT1.takes() && DJMT1.secondMode === "sampler") {
         var d = DJMT1.BANKS[i];
         midi.sendShortMsg(0x90 | d.channel, d.samplerPads[pad], on > 0 ? 0x7F : 0x00);
+        if (DJMT1.stays[i]) {
+            midi.sendShortMsg(0x90 | d.channel, d.hotcues[pad], on > 0 ? 0x7F : 0x00);
+        }
     }
 };
 
@@ -838,19 +903,21 @@ DJMT1.isListening = function () {
     return (DJMT1.phonesHeld[0] || DJMT1.phonesHeld[1]) && engine.getValue("[Wax]", "listen") > 0;
 };
 
-DJMT1.padPress = function (i, pad) {
+// As "wax_pad", or with SHIFT as "wax_pad_shift".
+DJMT1.padPress = function (i, pad, as) {
     // Should its last release have got lost, Mixxx would take it to be down still.
     DJMT1.padRelease(i, pad);
-    DJMT1.padHeld[i][pad] = true;
-    engine.setValue(DJMT1.BANKS[i].samplers[pad], "wax_pad", 1);
+    DJMT1.padHeld[i][pad] = as;
+    engine.setValue(DJMT1.BANKS[i].samplers[pad], as, 1);
 };
 
-// Whatever ACTIVE and the switch say by now: the sampler that was told of the press is told of the
-// release.
+// Whatever SHIFT, ACTIVE and the switch say by now: the sampler that was told of the press is told of
+// the release.
 DJMT1.padRelease = function (i, pad) {
-    if (DJMT1.padHeld[i][pad]) {
-        DJMT1.padHeld[i][pad] = false;
-        engine.setValue(DJMT1.BANKS[i].samplers[pad], "wax_pad", 0);
+    var as = DJMT1.padHeld[i][pad];
+    if (as) {
+        DJMT1.padHeld[i][pad] = "";
+        engine.setValue(DJMT1.BANKS[i].samplers[pad], as, 0);
     }
 };
 
@@ -896,6 +963,7 @@ DJMT1.setSecondMode = function (value) {
     DJMT1.endRolls();
     DJMT1.secondMode = mode;
     for (var i = 0; i < DJMT1.BANKS.length; i++) {
+        DJMT1.stays[i] = false;
         DJMT1.paintBank(i);
     }
 };
@@ -958,12 +1026,18 @@ DJMT1.paintSecondLayer = function (i) {
             }
         }
         midi.sendShortMsg(status, d.samplerPads[p], lit ? 0x7F : 0x00);
+        if (DJMT1.stays[i]) {
+            midi.sendShortMsg(status, d.hotcues[p], lit ? 0x7F : 0x00);
+        }
     }
     if (d.samplerModeLed !== null) {
         var on = (mode === "cueloop") ? DJMT1.bank[i] > 0
             : (mode === "looproll") ? DJMT1.rollSet[i] > 0
             : DJMT1.samplerHold[i];
         midi.sendShortMsg(status, d.samplerModeLed, on ? 0x7F : 0x00);
+        if (DJMT1.stays[i] && d.bankLed !== null) {
+            midi.sendShortMsg(status, d.bankLed, on ? 0x7F : 0x00);
+        }
     }
 };
 
@@ -1075,87 +1149,123 @@ DJMT1.toggleSamplerRepeat = function (i, value) {
 
 // Per-button entry points; a mapping <key> cannot pass arguments.
 DJMT1.hotcueA1 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[0] = false;
+    if (DJMT1.padSays(0, 0, false, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.hotcuePress(0, 0, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.hotcueA1Clear = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = false;
+DJMT1.hotcueA1Clear = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(0, 0, false, true, value, status)) {
+        return;
+    }
     DJMT1.hotcueClear(0, 0, value);
 };
 DJMT1.hotcueA2 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[0] = false;
+    if (DJMT1.padSays(0, 1, false, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.hotcuePress(0, 1, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.hotcueA2Clear = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = false;
+DJMT1.hotcueA2Clear = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(0, 1, false, true, value, status)) {
+        return;
+    }
     DJMT1.hotcueClear(0, 1, value);
 };
 DJMT1.hotcueA3 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[0] = false;
+    if (DJMT1.padSays(0, 2, false, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.hotcuePress(0, 2, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.hotcueA3Clear = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = false;
+DJMT1.hotcueA3Clear = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(0, 2, false, true, value, status)) {
+        return;
+    }
     DJMT1.hotcueClear(0, 2, value);
 };
 DJMT1.hotcueA4 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[0] = false;
+    if (DJMT1.padSays(0, 3, false, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.hotcuePress(0, 3, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.hotcueA4Clear = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = false;
+DJMT1.hotcueA4Clear = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(0, 3, false, true, value, status)) {
+        return;
+    }
     DJMT1.hotcueClear(0, 3, value);
 };
 DJMT1.samplerA1 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[0] = true;
+    if (DJMT1.padSays(0, 0, true, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.samplerPress(0, 0, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.samplerA1Eject = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = true;
+DJMT1.samplerA1Eject = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(0, 0, true, true, value, status)) {
+        return;
+    }
     DJMT1.samplerEject(0, 0, value);
 };
 DJMT1.samplerA2 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[0] = true;
+    if (DJMT1.padSays(0, 1, true, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.samplerPress(0, 1, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.samplerA2Eject = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = true;
+DJMT1.samplerA2Eject = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(0, 1, true, true, value, status)) {
+        return;
+    }
     DJMT1.samplerEject(0, 1, value);
 };
 DJMT1.samplerA3 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[0] = true;
+    if (DJMT1.padSays(0, 2, true, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.samplerPress(0, 2, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.samplerA3Eject = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = true;
+DJMT1.samplerA3Eject = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(0, 2, true, true, value, status)) {
+        return;
+    }
     DJMT1.samplerEject(0, 2, value);
 };
 DJMT1.samplerA4 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[0] = true;
+    if (DJMT1.padSays(0, 3, true, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.samplerPress(0, 3, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.samplerA4Eject = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = true;
+DJMT1.samplerA4Eject = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(0, 3, true, true, value, status)) {
+        return;
+    }
     DJMT1.samplerEject(0, 3, value);
 };
 DJMT1.bankA = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = false;
+    DJMT1.at(0, false);
+    if (DJMT1.stays[0]) {
+        DJMT1.toggleSamplerHold(0, value);
+        return;
+    }
     DJMT1.toggleBank(0, value);
 };
 DJMT1.samplerHoldA = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = true;
+    DJMT1.at(0, true);
     DJMT1.toggleSamplerHold(0, value);
 };
 DJMT1.samplerRepeatA = function (ch, ctrl, value) {
-    DJMT1.isSampler[0] = true;
+    DJMT1.at(0, true);
     DJMT1.toggleSamplerRepeat(0, value);
 };
 DJMT1.samplerGainA = function (ch, ctrl, value) {
@@ -1180,87 +1290,123 @@ DJMT1.phonesA = function (ch, ctrl, value, status) {
 };
 
 DJMT1.hotcueB1 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[1] = false;
+    if (DJMT1.padSays(1, 0, false, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.hotcuePress(1, 0, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.hotcueB1Clear = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = false;
+DJMT1.hotcueB1Clear = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(1, 0, false, true, value, status)) {
+        return;
+    }
     DJMT1.hotcueClear(1, 0, value);
 };
 DJMT1.hotcueB2 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[1] = false;
+    if (DJMT1.padSays(1, 1, false, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.hotcuePress(1, 1, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.hotcueB2Clear = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = false;
+DJMT1.hotcueB2Clear = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(1, 1, false, true, value, status)) {
+        return;
+    }
     DJMT1.hotcueClear(1, 1, value);
 };
 DJMT1.hotcueB3 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[1] = false;
+    if (DJMT1.padSays(1, 2, false, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.hotcuePress(1, 2, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.hotcueB3Clear = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = false;
+DJMT1.hotcueB3Clear = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(1, 2, false, true, value, status)) {
+        return;
+    }
     DJMT1.hotcueClear(1, 2, value);
 };
 DJMT1.hotcueB4 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[1] = false;
+    if (DJMT1.padSays(1, 3, false, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.hotcuePress(1, 3, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.hotcueB4Clear = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = false;
+DJMT1.hotcueB4Clear = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(1, 3, false, true, value, status)) {
+        return;
+    }
     DJMT1.hotcueClear(1, 3, value);
 };
 DJMT1.samplerB1 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[1] = true;
+    if (DJMT1.padSays(1, 0, true, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.samplerPress(1, 0, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.samplerB1Eject = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = true;
+DJMT1.samplerB1Eject = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(1, 0, true, true, value, status)) {
+        return;
+    }
     DJMT1.samplerEject(1, 0, value);
 };
 DJMT1.samplerB2 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[1] = true;
+    if (DJMT1.padSays(1, 1, true, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.samplerPress(1, 1, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.samplerB2Eject = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = true;
+DJMT1.samplerB2Eject = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(1, 1, true, true, value, status)) {
+        return;
+    }
     DJMT1.samplerEject(1, 1, value);
 };
 DJMT1.samplerB3 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[1] = true;
+    if (DJMT1.padSays(1, 2, true, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.samplerPress(1, 2, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.samplerB3Eject = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = true;
+DJMT1.samplerB3Eject = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(1, 2, true, true, value, status)) {
+        return;
+    }
     DJMT1.samplerEject(1, 2, value);
 };
 DJMT1.samplerB4 = function (ch, ctrl, value, status) {
-    DJMT1.isSampler[1] = true;
+    if (DJMT1.padSays(1, 3, true, false, value, status)) {
+        return;
+    }
     // A note-off is a release, whatever its velocity.
     DJMT1.samplerPress(1, 3, (status & 0xF0) === 0x80 ? 0 : value);
 };
-DJMT1.samplerB4Eject = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = true;
+DJMT1.samplerB4Eject = function (ch, ctrl, value, status) {
+    if (DJMT1.padSays(1, 3, true, true, value, status)) {
+        return;
+    }
     DJMT1.samplerEject(1, 3, value);
 };
 DJMT1.bankB = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = false;
+    DJMT1.at(1, false);
+    if (DJMT1.stays[1]) {
+        DJMT1.toggleSamplerHold(1, value);
+        return;
+    }
     DJMT1.toggleBank(1, value);
 };
 DJMT1.samplerHoldB = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = true;
+    DJMT1.at(1, true);
     DJMT1.toggleSamplerHold(1, value);
 };
 DJMT1.samplerRepeatB = function (ch, ctrl, value) {
-    DJMT1.isSampler[1] = true;
+    DJMT1.at(1, true);
     DJMT1.toggleSamplerRepeat(1, value);
 };
 DJMT1.samplerGainB = function (ch, ctrl, value) {
@@ -2275,6 +2421,10 @@ DJMT1.auto_loop_a = function (channel, control, value, status, group) {
 
 // AUTO LOOP A
 DJMT1.auto_loop_a_shift = function (channel, control, value, status, group) {
+    if (DJMT1.stays[0]) {
+        DJMT1.samplerTurn(0, value);
+        return;
+    }
     if (DJMT1.onThru("[Channel1]")) {
         // The record's beats, 2 ms a detent.
         if (DJMT1.wax("[Channel1]", "count")) {
@@ -2332,6 +2482,10 @@ DJMT1.auto_loop_a_sampler_shift = function (channel, control, value, status, gro
 DJMT1.auto_loop_a_push_shift = function (channel, control, value, status, group) {
     if (value !== 127) {
         return;   // release edge; act on the press only
+    }
+    if (DJMT1.stays[0] && !DJMT1.onThru("[Channel1]")) {
+        DJMT1.samplerTurnBack(0);
+        return;
     }
     if (DJMT1.wax("[Channel1]", "loop")) {
         DJMT1.waxPress("[Channel1]", "loop", "wax_loop_last");
@@ -2397,6 +2551,10 @@ DJMT1.auto_loop_b = function (channel, control, value, status, group) {
 
 // AUTO LOOP B
 DJMT1.auto_loop_b_shift = function (channel, control, value, status, group) {
+    if (DJMT1.stays[1]) {
+        DJMT1.samplerTurn(1, value);
+        return;
+    }
     if (DJMT1.onThru("[Channel2]")) {
         // The record's beats, 2 ms a detent.
         if (DJMT1.wax("[Channel2]", "count")) {
@@ -2454,6 +2612,10 @@ DJMT1.auto_loop_b_sampler_shift = function (channel, control, value, status, gro
 DJMT1.auto_loop_b_push_shift = function (channel, control, value, status, group) {
     if (value !== 127) {
         return;   // release edge; act on the press only
+    }
+    if (DJMT1.stays[1] && !DJMT1.onThru("[Channel2]")) {
+        DJMT1.samplerTurnBack(1);
+        return;
     }
     if (DJMT1.wax("[Channel2]", "loop")) {
         DJMT1.waxPress("[Channel2]", "loop", "wax_loop_last");
