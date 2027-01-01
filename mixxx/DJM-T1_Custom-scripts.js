@@ -439,6 +439,10 @@ DJMT1.hotcueClear = function (i, pad, value) {
     if (DJMT1.onThru(d.group)) {
         if (pad < DJMT1.WAX_FIXES.length) {
             DJMT1.waxPress(d.group, "count", DJMT1.WAX_FIXES[pad]);
+        } else if (engine.getValue(d.group, "wax_live_ready") > 0) {
+            // An experiment: the record without its vocals, and all of it again.
+            var without = engine.getValue(d.group, "wax_no_vocals") > 0;
+            engine.setValue(d.group, "wax_no_vocals", without ? 0 : 1);
         }
         return;
     }

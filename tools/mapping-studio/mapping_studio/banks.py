@@ -485,6 +485,10 @@ def generate(profile, prefix):
         *thru_guard(profile, prefix, "d.group", [
             f"if (pad < {prefix}.WAX_FIXES.length) {{",
             f'    {prefix}.waxPress(d.group, "count", {prefix}.WAX_FIXES[pad]);',
+            '} else if (engine.getValue(d.group, "wax_live_ready") > 0) {',
+            "    // An experiment: the record without its vocals, and all of it again.",
+            '    var without = engine.getValue(d.group, "wax_no_vocals") > 0;',
+            '    engine.setValue(d.group, "wax_no_vocals", without ? 0 : 1);',
             "}"]),
         f"    var n = {prefix}.bank[i] * d.perBank + pad + 1;",
         '    engine.setValue(d.group, "hotcue_" + n + "_clear", 1);',

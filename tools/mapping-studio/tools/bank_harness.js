@@ -523,6 +523,16 @@ if (DJMT1.wax) {
     DJMT1.hotcueA1Clear(0, 0, 127);
     DJMT1.hotcueA1Clear(0, 0, 0);
     check("SHIFT + hot cue 1 corrects the beat, as without a loop", all() === "wax_beats_half 1,wax_beats_half 0");
+    writes.length = 0;
+    const fourth = () => { writes.length = 0; DJMT1.hotcueA4Clear(0, 0, 127); DJMT1.hotcueA4Clear(0, 0, 0); return all(); };
+    check("SHIFT + hot cue 4 does nothing in a Mixxx that cannot leave out the vocals", fourth() === "");
+    engine.setValue(G, "wax_live_ready", 1);
+    check("... and in one that can, it does", fourth() === "wax_no_vocals 1");
+    check("... and brings them back", fourth() === "wax_no_vocals 0");
+    engine.setValue(G, "passthrough", 0);
+    check("... and not on thru it clears that hot cue, as ever", fourth() === "hotcue_4_clear 1");
+    engine.setValue(G, "passthrough", 1);
+    engine.setValue(G, "wax_live_ready", 0);
     can(1, 1, 0);
     check("the loop is over: the lights count again", lit() === "0001");
     writes.length = 0;
