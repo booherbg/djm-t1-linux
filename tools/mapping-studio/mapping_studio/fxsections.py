@@ -47,7 +47,7 @@ the other control where it stands rather than jump it.
 Except "filter". That key is no control of the unit's: it is the super knob of
 the group named by `filter`, the section's deck's own filter in Mixxx (its
 quick effect), which plays whatever the units do. Left of the middle takes the
-highs away, right of it the lows, both down to nothing, and in the middle it
+highs away, right of it the lows (how, is up to Mixxx), and in the middle it
 is off. It has no soft takeover: the filter is where the knob is, from the
 first move on, and one that something has switched off is switched on by it.
 When no unit's knob turns the filter any more it goes back to the middle.
