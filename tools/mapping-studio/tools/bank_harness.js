@@ -548,11 +548,12 @@ if (DJMT1.wax) {
     cue(3, 0);
     cue(4, 127);
     writes.length = 0;
+    const slices = () => writes.filter((w) => w[1].startsWith("wax_slice")).map((w) => w[1] + " " + w[2]).join();
     DJMT1.shutdownBanks();
-    check("the mapping ends while two are held: they are let go of", all() === "wax_slice_1 0,wax_slice_4 0");
+    check("the mapping ends while two are held: they are let go of", slices() === "wax_slice_1 0,wax_slice_4 0");
     writes.length = 0;
     DJMT1.shutdownBanks();
-    check("... once", all() === "");
+    check("... once", slices() === "");
     can(0, 0, 0);
     engine.setValue(G, "passthrough", 0);
     writes.length = 0;
@@ -1030,8 +1031,9 @@ if (DJMT1.wax && !noTake) {
     check("... a note-off lets go of it, whatever its velocity", did(() => b2.pad(0x40, 0x80)) === b2.s + "wax_pad0");
     b1.pad(127);
     b3.pad(127);
-    check("... the mapping ends while two are held: they are let go of", did(() => DJMT1.shutdownBanks()) === b1.s + "wax_pad0," + b3.s + "wax_pad0");
-    check("... once", did(() => { DJMT1.shutdownBanks(); b1.pad(0); b3.pad(0); }) === "");
+    const pressed = (fn) => did(fn).split(",").filter((c) => /wax_pad/.test(c)).join();
+    check("... the mapping ends while two are held: they are let go of", pressed(() => DJMT1.shutdownBanks()) === b1.s + "wax_pad0," + b3.s + "wax_pad0");
+    check("... once", pressed(() => { DJMT1.shutdownBanks(); b1.pad(0); b3.pad(0); }) === "");
     set(G, { wax_can_slice: 1 });
     check("... in hot cue mode the same button is still the loop's beat", did(() => { b2.cue(127); b2.pad(0); }) === G + "wax_slice_21," + G + "wax_slice_20");
     set(G, { wax_can_slice: 0 });
@@ -1250,14 +1252,23 @@ if (DJMT1.wax && !noTake) {
     }
 
     // The next start of Mixxx: it is on already.
+    set(G, { wax_mixer_fader: 0 });
+    set(GB, { wax_mixer_fader: 0 });
     DJMT1.shutdownBanks();
+    check("a mapping that ends takes back where the faders are: nobody says any more when they are moved",
+        values[key(G, "wax_mixer_fader")] === -1 && values[key(GB, "wax_mixer_fader")] === -1);
     connections.length = 0;
     timers = [];
     eight.forEach((b) => set(b.s, aLoop));
     lamps(eight, 0);
     lamps([b2], 1);
     const next = load();
-    check("a mapping that starts says nothing of the mixer, which it does not know yet", !/wax_mixer|wax_pad/.test(did(() => next.initBanks())));
+    set(G, { wax_mixer_fader: 0 });
+    set(GB, { wax_mixer_fader: 0.5 });
+    const said = did(() => next.initBanks());
+    check("a mapping that starts does not know where the mixer's faders are, and says so: one was down, for split cue",
+        values[key(G, "wax_mixer_fader")] === -1 && values[key(GB, "wax_mixer_fader")] === -1);
+    check("... and nothing else of the mixer, nor presses a button", !/wax_mixer_trim|wax_pad/.test(said));
     check("... and the lights are Mixxx's at once", eight.every((b) => b.light() === (b === b2 ? 0x7F : 0)));
     check("... as the presses are", did(() => { next.samplerPress(0, 0, 127); next.samplerPress(0, 0, 0); }) === b1.s + "wax_pad1," + b1.s + "wax_pad0");
 }

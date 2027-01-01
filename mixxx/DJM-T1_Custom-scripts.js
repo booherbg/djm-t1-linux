@@ -201,6 +201,7 @@ DJMT1.initBanks = function () {
     }
     DJMT1.followSecondMode();
     DJMT1.followTake();
+    DJMT1.forgetFaders();
     DJMT1.followSamplers();
 };
 
@@ -272,6 +273,7 @@ DJMT1.shutdownBanks = function () {
             midi.sendShortMsg(0x90 | d.channel, d.cueLed, 0);
         }
     }
+    DJMT1.forgetFaders();
 };
 
 // Every hot cue in every bank is watched, not just the visible four:
@@ -724,6 +726,16 @@ DJMT1.mixerMoved = function (i, control, value) {
         // Whether pads take or not: the mixer says where they are only as they are moved.
         engine.setValue(DJMT1.BANKS[i].group, which === 1 ? "wax_mixer_fader" : "wax_mixer_trim",
             DJMT1.mixer[i][which]);
+    }
+};
+
+// Where the faders are nobody knows yet, or any more: split cue would go on believing that one is
+// down.
+DJMT1.forgetFaders = function () {
+    if (DJMT1.hasTake) {
+        DJMT1.BANKS.forEach(function (d) {
+            engine.setValue(d.group, "wax_mixer_fader", -1);
+        });
     }
 };
 

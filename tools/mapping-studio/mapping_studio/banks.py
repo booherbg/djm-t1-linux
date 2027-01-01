@@ -251,7 +251,7 @@ def generate(profile, prefix):
         f"        {prefix}.paintBank(i);",
         "    }",
         f"    {prefix}.followSecondMode();",
-        *([f"    {prefix}.followTake();"] if take else []),
+        *([f"    {prefix}.followTake();", f"    {prefix}.forgetFaders();"] if take else []),
         *([f"    {prefix}.followSamplers();"] if wax else []),
         "};",
         "",
@@ -326,6 +326,7 @@ def generate(profile, prefix):
             "        }",
         ]),
         "    }",
+        *([f"    {prefix}.forgetFaders();"] if take else []),
         "};",
         "",
         "// Every hot cue in every bank is watched, not just the visible four:",
@@ -886,6 +887,16 @@ _WAX_SAMPLERS_JS = """
 @TAKE@            @P@.mixer[i][which]);
 @TAKE@    }
 };
+
+@TAKE@// Where the faders are nobody knows yet, or any more: split cue would go on believing that one is
+@TAKE@// down.
+@TAKE@@P@.forgetFaders = function () {
+@TAKE@    if (@P@.hasTake) {
+@TAKE@        @P@.BANKS.forEach(function (d) {
+@TAKE@            engine.setValue(d.group, "wax_mixer_fader", -1);
+@TAKE@        });
+@TAKE@    }
+@TAKE@};
 
 @P@.mixerLevel = function (i) {
     return @P@.mixer[i][0] * @P@.mixer[i][1];

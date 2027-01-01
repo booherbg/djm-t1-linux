@@ -139,7 +139,8 @@ function both(what, fn) {
     one.filter((c) => c.startsWith("set ")).forEach((c) => { seen[c.split(",")[1].split(" ")[0]] = true; });
 }
 
-// As it starts AFTER asks for the switch as well, and follows it if there is one. That is all.
+// As it starts AFTER asks for the switch as well, and follows it if there is one. And it says that it
+// does not know where the mixer's faders are. That is all.
 before.script.init("compare", false);
 after.script.init("compare", false);
 {
@@ -160,6 +161,7 @@ after.script.init("compare", false);
     const expected = noTake ? ["connect [Wax],take"]
         : ["connect [Wax],take", "connect [Wax],throw", "connect [Wax],enabled"]
             .concat([1, 2, 3, 4, 5, 6, 7, 8].map((n) => "connect [Sampler" + n + "],wax_pad_lamp"))
+            .concat([1, 2].map((n) => "set [Channel" + n + "],wax_mixer_fader -1"))
             .concat("get [Wax],take");
     if (more.slice().sort().join() !== expected.slice().sort().join()) {
         console.log("FAIL the start: it should ask for\n    " + expected.join("\n    ") + "\n  more than before, and does so for\n    " + more.join("\n    "));
