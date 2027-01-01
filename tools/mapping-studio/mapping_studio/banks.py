@@ -251,7 +251,7 @@ def generate(profile, prefix):
         f"        {prefix}.paintBank(i);",
         "    }",
         f"    {prefix}.followSecondMode();",
-        *([f"    {prefix}.followTake();", f"    {prefix}.forgetFaders();"] if take else []),
+        *([f"    {prefix}.followTake();", f"    {prefix}.forgetMixer();"] if take else []),
         *([f"    {prefix}.followSamplers();"] if wax else []),
         "};",
         "",
@@ -326,7 +326,7 @@ def generate(profile, prefix):
             "        }",
         ]),
         "    }",
-        *([f"    {prefix}.forgetFaders();"] if take else []),
+        *([f"    {prefix}.forgetMixer();"] if take else []),
         "};",
         "",
         "// Every hot cue in every bank is watched, not just the visible four:",
@@ -591,6 +591,17 @@ def generate(profile, prefix):
                 f"    {prefix}.mixerMoved({i}, ctrl, value);",
                 "};",
             ]),
+            # The mixer turns its own CUE on and off with every press, and this is the same in Mixxx.
+            *([] if not d.get("phones") else [
+                f"{prefix}.phones{deck} = function (ch, ctrl, value, status) {{",
+                "    var down = value > 0 && (status & 0xF0) !== 0x80;",
+                "    if (down) {",
+                f"        engine.setValue(\"{d['group']}\", \"pfl\",",
+                f"            engine.getValue(\"{d['group']}\", \"pfl\") > 0 ? 0 : 1);",
+                "    }",
+                *([f"    {prefix}.phonesTold({i}, down);"] if take else []),
+                "};",
+            ]),
             "",
         ]
     return out
@@ -719,7 +730,7 @@ _WAX_SAMPLERS_JS = """
     }
     if (value === 0) {
         @P@.samplerRelease(i, pad);
-@TAKE@    } else if (@P@.takes() && (!@P@.samplerHold[i] || @P@.isPart(i)
+@TAKE@    } else if (@P@.takes() && (!@P@.samplerHold[i] || @P@.isPart(i) || @P@.isListening()
 @TAKE@            || !(engine.getValue(s, "track_loaded") > 0))) {
 @TAKE@        // With ACTIVE lit a full one sounds for as long as it is held, as below.
 @TAKE@        @P@.padPress(i, pad);
@@ -889,11 +900,13 @@ _WAX_SAMPLERS_JS = """
 };
 
 @TAKE@// Where the faders are nobody knows yet, or any more: split cue would go on believing that one is
-@TAKE@// down.
-@TAKE@@P@.forgetFaders = function () {
+@TAKE@// down. Nor does anybody hold a headphone CUE.
+@TAKE@@P@.forgetMixer = function () {
+@TAKE@    @P@.phonesHeld = [];
 @TAKE@    if (@P@.hasTake) {
 @TAKE@        @P@.BANKS.forEach(function (d) {
 @TAKE@            engine.setValue(d.group, "wax_mixer_fader", -1);
+@TAKE@            engine.setValue(d.group, "wax_listen", 0);
 @TAKE@        });
 @TAKE@    }
 @TAKE@};
@@ -981,6 +994,21 @@ _TAKE_JS = """\
         var d = @P@.BANKS[i];
         midi.sendShortMsg(0x90 | d.channel, d.samplerPads[pad], on > 0 ? 0x7F : 0x00);
     }
+};
+
+// With the headphone CUE of a channel held the buttons are for listening: only the DJ hears what they
+// play (docs/live-loop.md of the appliance). Mixxx does that, and is told that it is held.
+@P@.phonesHeld = [];    // per deck
+
+@P@.phonesTold = function (i, isHeld) {
+    @P@.phonesHeld[i] = isHeld;
+    if (@P@.hasTake) {
+        engine.setValue(@P@.BANKS[i].group, "wax_listen", isHeld ? 1 : 0);
+    }
+};
+
+@P@.isListening = function () {
+    return (@P@.phonesHeld[0] || @P@.phonesHeld[1]) && engine.getValue("[Wax]", "listen") > 0;
 };
 
 @P@.padPress = function (i, pad) {
@@ -1419,6 +1447,9 @@ def generate_actions(profile, prefix):
 
     With `pulse` a press on a deck with a track writes 1 and 0, for a SHIFT function:
     SHIFT may be let go of first, and then the release is another button's.
+
+    `phones` is the deck whose headphone CUE the button is without SHIFT. If SHIFT is
+    pressed while that is held, its release comes here.
     """
     actions = profile.data.get("actions") or []
     if not actions:
@@ -1429,6 +1460,9 @@ def generate_actions(profile, prefix):
             g, k = a["group"], a["key"]
             out += [f"{prefix}.{a['id']} = function (ch, ctrl, value, status) {{",
                     "    var down = value > 0 && (status & 0xF0) !== 0x80;"]
+            if a.get("phones") and _takes(profile):
+                i = [d["deck"] for d in _decks(profile)].index(a["phones"])
+                out += ["    if (!down) {", f"        {prefix}.phonesTold({i}, false);", "    }"]
             instead = a.get("on_thru")
             if instead:
                 tg, tk = instead

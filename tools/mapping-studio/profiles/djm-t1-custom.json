@@ -2644,7 +2644,9 @@
    "targets": {
     "base": {
      "group": "[Channel1]",
-     "key": "pfl"
+     "key": "pfl",
+     "script": "DJMT1.phonesA",
+     "external": true
     },
     "shift": {
      "group": "[Channel1]",
@@ -2739,7 +2741,9 @@
    "targets": {
     "base": {
      "group": "[Channel2]",
-     "key": "pfl"
+     "key": "pfl",
+     "script": "DJMT1.phonesB",
+     "external": true
     },
     "shift": {
      "group": "[Channel2]",
@@ -4586,7 +4590,8 @@
     "mixer": {
      "trim": 13,
      "fader": 21
-    }
+    },
+    "phones": true
    },
    {
     "deck": "B",
@@ -4619,7 +4624,8 @@
     "mixer": {
      "trim": 14,
      "fader": 22
-    }
+    },
+    "phones": true
    }
   ],
   "second_mode": {
@@ -4658,7 +4664,7 @@
   "Each FX section plays two effect units on one deck: FX1 units 1 and 2 on deck 1, FX2 units 3 and 4 on deck 2. The mapping sets that routing every time it starts. The ASSIGN buttons are grouped by deck, and each deck's pair picks which of its two units the FX section controls: under deck A, FX1 ASSIGN picks unit 1 and FX2 ASSIGN unit 2; under deck B, FX1 ASSIGN picks unit 3 and FX2 ASSIGN unit 4. The lit button says which. The section's ON, DRY/WET, level knobs and effect buttons all follow it. What DRY/WET turns is picked for each unit by a button on the fx page, which remembers it: 'knob: filter' (units 1 and 3 to begin with), 'knob: super', the unit's super knob, which moves every effect's meta knob at once (units 2 and 4), or 'knob: d/w', its dry/wet mix. Super and d/w are picked up where they stand, with no jump. SHIFT + ASSIGN keeps the stock pitch bend.",
   "Picking a unit changes only what the section controls. Each unit keeps its own on/off state, so both of a deck's units can run at once and one left on keeps playing while the other is adjusted. After a switch the knobs pick up the new unit's settings by soft takeover: a knob does nothing until it passes the value the unit already has.",
   "The filter on DRY/WET is Mixxx's own for the deck (its quick effect), not one of the units' effects: it takes up no slot, FX ON does not switch it, and a record on thru goes through it too. Left of the middle it takes the highs away, right of it the lows, at both ends down to nothing, and in the middle it is off. It is where the knob is, with nothing to pick up; the mixer does not say where its knobs stand until they move, so after a start it is off until the first turn. Selecting the other unit leaves it as it is.",
-  "The CH1/CH2 faders, TRIM, HI/MID/LOW and the crossfader do not move Mixxx's, since the analog mixer already does them and mapping them would apply them twice. Mixer-section MIDI (the CH1/CH2 buttons) can stay off. If a channel's button is lit, the script notes where TRIM and the fader are, for two things only: how loud a loop of a record is in the sampler that it goes to, and split cue. A Mixxx whose SELECT buttons take from the record is told as well ([ChannelN],wax_mixer_trim and wax_mixer_fader: what each of them does, as a factor). It goes by where they were last if the button is switched off again.\nWith split cue on (options > controller, off to begin with), a deck whose fader is all the way down has itself on the left and what the room hears on the right. Leave both buttons lit then: with one switched off Mixxx does not learn that the fader opens, and the room would hear the split.",
+  "The CH1/CH2 faders, TRIM, HI/MID/LOW and the crossfader do not move Mixxx's, since the analog mixer already does them and mapping them would apply them twice. Mixer-section MIDI (the CH1/CH2 buttons) can stay off. If a channel's button is lit, the script notes where TRIM and the fader are, for three things only: how loud a loop of a record is in the sampler that it goes to, split cue, and a sampler that is heard in the headphones only (below). A Mixxx whose SELECT buttons take from the record is told as well ([ChannelN],wax_mixer_trim and wax_mixer_fader: what each of them does, as a factor). It goes by where they were last if the button is switched off again.\nWith split cue on (options > controller, off to begin with), a deck whose fader is all the way down has itself on the left and what the room hears on the right. Leave both buttons lit then: with one switched off Mixxx does not learn that the fader opens, and the room would hear the split.",
   "FX ON switches the selected effect unit on and off through its master enable, and its light shows that enable. SHIFT+FX ON steps that unit's chain preset, which nothing else on this panel reaches.",
   "SNAP is TRAKTOR's snap-to-grid and SHIFT+SNAP its quantize. Mixxx has only quantize, so SNAP drives quantize on both decks and SHIFT+SNAP drives slip.",
   "SHIFT + the six effect buttons are library favorites (they need Mixxx patch 0014): FX1-1 to FX1-3 are favorites 1-3 and FX2-1 to FX2-3 favorites 4-6. Select anything in the library's sidebar - a Rekordbox or Serato playlist on a DJ's drive, a crate, a playlist, a folder - and hold SHIFT + a button for a second: its light flashes and SNAP blinks three times, and letting go then stores it. A tap of SHIFT + that button then jumps to it from any page, on the library page with the track list focused. A favorite on a drive that is not plugged in does nothing. When the same drive comes back it works again once the drive has been opened in the sidebar, since favorites are kept by the drive's mount path; a different drive never matches. Let go of the button before SHIFT. Effects are chosen on the fx page's selectors instead of by SHIFT + effect button, and SHIFT + an effect knob still does nothing: these are absolute knobs, so choosing by knob would make the effect depend on where the knob sits.",
@@ -4673,7 +4679,8 @@
   "With 'pads: loops' on (options > controller; it is on to begin with, and needs 'record tools' and 'throw' under records), the SELECT buttons as the samplers collect loops of the record on thru and play them. The four on the left are for deck 1, the four on the right for deck 2, and AUTO LOOP says how many beats a button takes. Mixxx does all of it, and the same for a touch on the screen: the mapping only tells it that a button is pressed and that it is let go of ([SamplerN],wax_pad), or that it is pressed with SHIFT (wax_pad_clear).\n\n| The sampler | a press | SHIFT + press |\n|---|---|---|\n| is empty, and the deck is on thru | takes 4, 8 or 16 beats from the nearest 1, unheard | nothing |\n| is taking | that is enough: it ends with the nearest of 1, 2 or 4 bars | drops it |\n| is ready | starts on the next 1 | empties it |\n| is about to start | does not start | empties it |\n| plays | stops at the end of the bar | stops at once and empties it |\n| is about to stop | stops at once | stops at once and empties it |\n\nWith 1 or 2 on AUTO LOOP a button takes that many beats, from the nearest beat. If nobody has said where the 1 is since the needle came down, the press says it. A press that is up to a quarter of a beat late starts or stops the loop at once, and in step. While the deck itself loops the record, a tap on an empty button hands that loop over and the record is quiet; held for 0.4 s, it takes a silent copy and the deck loops on. If the deck is not on thru, an empty button loads the track that is selected in the library. A sample that is no loop starts and stops at once.\n\nThe light is Mixxx's as well ([SamplerN],wax_pad_lamp): it blinks fast while the sampler takes, or is about to start or stop; it is on when the sampler is ready, and goes off for a moment on every beat while it plays; three blinks say that nothing could be taken, because there is no beat yet, for example.\n\nWith ACTIVE lit a button that has something in it plays it for as long as it is held, at once, a loop from its 1 on the nearest beat; an empty one takes, as it does without. SHIFT + ACTIVE (repeat, for samples that are no loops) and SHIFT + AUTO LOOP (how loud the four are) stay what they are.",
   "With 'pads: parts' on as well (options > controller, on to begin with; it needs the appliance's djm-stems), a loop that is in a sampler is taken apart in the background into drums, bass, vocals and other. When the letters D B V O in its field on the screen are lit, its button held for 0.4 s leads to them: from then on the deck's four buttons are the drums, bass, vocals and the rest of that loop, each lit while that part is heard.\n\n| While they are its parts | |\n|---|---|\n| a press | the part is off, or on again, at once |\n| held for longer | the part is off (or on) until it is let go of |\n| SHIFT + press | only this part; once more, all four |\n| ACTIVE, or a touch on the loop's name | back to the loops |\n| SELECT | the hot cues; once more, the loops |\n\nWhat was turned off stays off, back among the loops as well. A loop whose parts are ready starts and stops as its button is let go of, and not as it is pressed, so that holding it changes nothing. With ACTIVE lit a button plays its loop for as long as it is held, so there the way to the parts is the loop's field on the screen, held. It is [ChannelN],wax_parts_of, the number of the sampler, and [SamplerN],wax_part_1 to 4.",
   "With 'pads: loops' off, or in a live-loop Mixxx that does not have it, an empty button of the samplers takes only the loop that the deck is playing just then: it blinks until the loop is there, the sampler goes on with it from the next beat, and the deck is quiet until the needle is lifted or AUTO LOOP is pushed, which brings the record back. The loop stays in the slot. The button stops it and plays it again, in time with whatever is playing then, and a new record on the deck does not stop it. If its beats come between those of what else plays, SHIFT + button moves it over by half a beat, and once more moves it back. Turned down to nothing it counts as stopped: the button starts it again, SHIFT + button empties the slot. The four buttons on the left take the loop of deck 1 only, those on the right that of deck 2.",
-  "SHIFT + ACTIVE in hot cue mode says: this is the 1. The numbered bar lines of the track on the deck move to the nearest beat; pressed between two lines, more than a third of a beat from both, the lines move by half a beat too. That is saved with the track. It is [ChannelN],beats_downbeat_here; in a Mixxx without that nothing happens. On thru it does what CUE does there: this beat of the record is the 1, and the track that is still loaded is left alone."
+  "SHIFT + ACTIVE in hot cue mode says: this is the 1. The numbered bar lines of the track on the deck move to the nearest beat; pressed between two lines, more than a third of a beat from both, the lines move by half a beat too. That is saved with the track. It is [ChannelN],beats_downbeat_here; in a Mixxx without that nothing happens. On thru it does what CUE does there: this beat of the record is the 1, and the track that is still loaded is left alone.",
+  "The headphone CUE buttons turn Mixxx's headphone CUE of the deck on and off, as the mixer does its own with the same press. Mixxx is also told for how long one is held ([ChannelN],wax_listen). Meanwhile the buttons of the samplers are for listening: if the fader of that channel is all the way down, the sampler starts at once, in the place of that deck, and only the DJ hears it. That is so with ACTIVE lit too. It ends with the next press, as CUE is let go of, or as soon as the fader opens. Like split cue it needs CH1 and CH2 lit, and options > controller switches it off ([Wax],listen). In a Mixxx without it CUE is what it was."
  ],
  "actions": [
   {
@@ -4728,6 +4735,7 @@
    "group": "[Channel1]",
    "key": "bpm_tap",
    "momentary": true,
+   "phones": "A",
    "on_thru": [
     "[TerminalWide]",
     "wax_tap_1"
@@ -4749,6 +4757,7 @@
    "group": "[Channel2]",
    "key": "bpm_tap",
    "momentary": true,
+   "phones": "B",
    "on_thru": [
     "[TerminalWide]",
     "wax_tap_2"

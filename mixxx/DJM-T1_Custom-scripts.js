@@ -201,7 +201,7 @@ DJMT1.initBanks = function () {
     }
     DJMT1.followSecondMode();
     DJMT1.followTake();
-    DJMT1.forgetFaders();
+    DJMT1.forgetMixer();
     DJMT1.followSamplers();
 };
 
@@ -273,7 +273,7 @@ DJMT1.shutdownBanks = function () {
             midi.sendShortMsg(0x90 | d.channel, d.cueLed, 0);
         }
     }
-    DJMT1.forgetFaders();
+    DJMT1.forgetMixer();
 };
 
 // Every hot cue in every bank is watched, not just the visible four:
@@ -560,7 +560,7 @@ DJMT1.samplerPlay = function (i, pad, value) {
     }
     if (value === 0) {
         DJMT1.samplerRelease(i, pad);
-    } else if (DJMT1.takes() && (!DJMT1.samplerHold[i] || DJMT1.isPart(i)
+    } else if (DJMT1.takes() && (!DJMT1.samplerHold[i] || DJMT1.isPart(i) || DJMT1.isListening()
             || !(engine.getValue(s, "track_loaded") > 0))) {
         // With ACTIVE lit a full one sounds for as long as it is held, as below.
         DJMT1.padPress(i, pad);
@@ -730,11 +730,13 @@ DJMT1.mixerMoved = function (i, control, value) {
 };
 
 // Where the faders are nobody knows yet, or any more: split cue would go on believing that one is
-// down.
-DJMT1.forgetFaders = function () {
+// down. Nor does anybody hold a headphone CUE.
+DJMT1.forgetMixer = function () {
+    DJMT1.phonesHeld = [];
     if (DJMT1.hasTake) {
         DJMT1.BANKS.forEach(function (d) {
             engine.setValue(d.group, "wax_mixer_fader", -1);
+            engine.setValue(d.group, "wax_listen", 0);
         });
     }
 };
@@ -819,6 +821,21 @@ DJMT1.followLamp = function (i, pad, on) {
         var d = DJMT1.BANKS[i];
         midi.sendShortMsg(0x90 | d.channel, d.samplerPads[pad], on > 0 ? 0x7F : 0x00);
     }
+};
+
+// With the headphone CUE of a channel held the buttons are for listening: only the DJ hears what they
+// play (docs/live-loop.md of the appliance). Mixxx does that, and is told that it is held.
+DJMT1.phonesHeld = [];    // per deck
+
+DJMT1.phonesTold = function (i, isHeld) {
+    DJMT1.phonesHeld[i] = isHeld;
+    if (DJMT1.hasTake) {
+        engine.setValue(DJMT1.BANKS[i].group, "wax_listen", isHeld ? 1 : 0);
+    }
+};
+
+DJMT1.isListening = function () {
+    return (DJMT1.phonesHeld[0] || DJMT1.phonesHeld[1]) && engine.getValue("[Wax]", "listen") > 0;
 };
 
 DJMT1.padPress = function (i, pad) {
@@ -1153,6 +1170,14 @@ DJMT1.selectA = function (ch, ctrl, value) {
 DJMT1.mixerA = function (ch, ctrl, value) {
     DJMT1.mixerMoved(0, ctrl, value);
 };
+DJMT1.phonesA = function (ch, ctrl, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (down) {
+        engine.setValue("[Channel1]", "pfl",
+            engine.getValue("[Channel1]", "pfl") > 0 ? 0 : 1);
+    }
+    DJMT1.phonesTold(0, down);
+};
 
 DJMT1.hotcueB1 = function (ch, ctrl, value, status) {
     DJMT1.isSampler[1] = false;
@@ -1249,6 +1274,14 @@ DJMT1.selectB = function (ch, ctrl, value) {
 };
 DJMT1.mixerB = function (ch, ctrl, value) {
     DJMT1.mixerMoved(1, ctrl, value);
+};
+DJMT1.phonesB = function (ch, ctrl, value, status) {
+    var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (down) {
+        engine.setValue("[Channel2]", "pfl",
+            engine.getValue("[Channel2]", "pfl") > 0 ? 0 : 1);
+    }
+    DJMT1.phonesTold(1, down);
 };
 
 // One button, same control on several decks.
@@ -1354,6 +1387,9 @@ DJMT1.cueA = function (ch, ctrl, value, status) {
 
 DJMT1.tapA = function (ch, ctrl, value, status) {
     var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (!down) {
+        DJMT1.phonesTold(0, false);
+    }
     if (down && (DJMT1.onThru("[Channel1]") || !engine.getValue("[Channel1]", "track_loaded"))) {
         engine.setValue("[TerminalWide]", "wax_tap_1",
             engine.getValue("[TerminalWide]", "wax_tap_1") > 0 ? 0 : 1);
@@ -1375,6 +1411,9 @@ DJMT1.cueB = function (ch, ctrl, value, status) {
 
 DJMT1.tapB = function (ch, ctrl, value, status) {
     var down = value > 0 && (status & 0xF0) !== 0x80;
+    if (!down) {
+        DJMT1.phonesTold(1, false);
+    }
     if (down && (DJMT1.onThru("[Channel2]") || !engine.getValue("[Channel2]", "track_loaded"))) {
         engine.setValue("[TerminalWide]", "wax_tap_2",
             engine.getValue("[TerminalWide]", "wax_tap_2") > 0 ? 0 : 1);

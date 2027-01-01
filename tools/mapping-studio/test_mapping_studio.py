@@ -576,7 +576,8 @@ class TestPadsThatTake(unittest.TestCase):
     HARNESS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "tools", "compare_harness.js")
     # What such a script says, and no other one does.
-    WORDS = ("wax_pad", "wax_mixer", '"take"', "takes()", "hasTake", "wax_parts_of", "selectPress")
+    WORDS = ("wax_pad", "wax_mixer", '"take"', "takes()", "hasTake", "wax_parts_of", "selectPress",
+             "wax_listen")
 
     def scripts(self):
         """Without them and with them, and the mapping."""
@@ -632,6 +633,23 @@ class TestPadsThatTake(unittest.TestCase):
                 self.assertEqual(bound.get((status, note)), "DJMT1.select" + deck)
         # With SHIFT it is the crossfader's.
         self.assertFalse({("0x90", "0x59"), ("0x90", "0x5A")} & set(bound))
+
+    def test_the_headphone_cue_is_told_to_the_script(self):
+        # Without them too, and then it only goes on and off in Mixxx, as before.
+        before, after, xml = self.scripts()
+        root = ET.fromstring(xml)
+        bound = {(c.findtext("status"), c.findtext("midino")): c.findtext("key")
+                 for c in root.findall(".//controls/control")}
+        for note, shifted, deck in (("0x2F", "0x6F", "A"), ("0x30", "0x70", "B")):
+            for status in ("0x90", "0x80"):
+                self.assertEqual(bound.get((status, note)), "DJMT1.phones" + deck)
+                self.assertEqual(bound.get((status, shifted)), "DJMT1.tap" + deck)
+            for js in (before, after):
+                self.assertIn(f"DJMT1.phones{deck} = function", js)
+        for name in ("pioneer-djm-t1.json", "reloop-ready.json"):
+            p = Profile.load(os.path.join(os.path.dirname(self.PROFILE), name))
+            xml, js, _fn = export_mixxx.export(p)
+            self.assertNotIn("phones", js, name)
 
     def test_the_doc_says_what_a_press_does(self):
         doc = os.path.join(os.path.dirname(self.HARNESS), "mapping_doc.py")

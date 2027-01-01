@@ -33,7 +33,7 @@ const connections = [];
 const leds = {};
 
 const key = (g, k) => g + "," + k;
-const TAKE = /^(take|wax_pad(_\w+)?|wax_parts_of|wax_can_take|wax_mixer_\w+|beats_downbeat_here|beat_count)$/;
+const TAKE = /^(take|listen|wax_pad(_\w+)?|wax_parts_of|wax_can_take|wax_listen|wax_mixer_\w+|beats_downbeat_here|beat_count)$/;
 // Mixxx starts with four samplers. The others are there once it has read the skin that asks for them.
 const LATE = /^\[Sampler[5-8]\]$/;
 const missing = (g, k) => (!skinLoaded && g === SKIN) || (lateSkin && !skinLoaded && LATE.test(g)) || (noTake && TAKE.test(k));
@@ -910,6 +910,11 @@ if (DJMT1.wax && noTake) {
             }
         }
         for (const cc of [13, 21, 77, 85]) { DJMT1.mixerA(0, cc, 90, 0xB0); }
+        DJMT1.phonesA(0, 47, 127, 0x90);
+        DJMT1.samplerPress(0, 0, 127);
+        DJMT1.samplerPress(0, 0, 0);
+        DJMT1.phonesA(0, 47, 0, 0x90);
+        DJMT1.tapA(0, 111, 0, 0x90);
         DJMT1.samplerHoldA(0, A.samplerModeLed, 127);
         DJMT1.selectA(0, 25, 127);
         DJMT1.selectA(0, 25, 0);
@@ -1220,6 +1225,36 @@ if (DJMT1.wax && !noTake) {
         DJMT1.mixerA(0, 21, 127, 0xB0);
     }
 
+    // The headphone CUE of a channel, held: then the buttons are for listening. Mixxx does that, and
+    // is told that it is held. The mixer turns its own CUE on and off with every press.
+    set("[Wax]", { take: 1, listen: 1 });
+    eight.forEach((b) => set(b.s, aLoop));
+    for (const [deck, g, note] of [["A", G, 47], ["B", GB, 48]]) {
+        const phones = (v, status) => DJMT1["phones" + deck](0, note, v, status || 0x90);
+        set(g, { pfl: 0, wax_listen: 0 });
+        check("deck " + deck + ": its headphone CUE goes on in Mixxx as ever, and is held", did(() => phones(127)) === g + "pfl1," + g + "wax_listen1");
+        check("... with it held, a pad says no more than that it is pressed", did(() => tap(b2)) === b2.s + "wax_pad1," + b2.s + "wax_pad0");
+        check("... and then let go of", did(() => phones(0)) === g + "wax_listen0");
+        check("... pressed again it goes off", did(() => phones(127)) === g + "pfl0," + g + "wax_listen1");
+        check("... a note-off is a release too", did(() => phones(0x40, 0x80)) === g + "wax_listen0");
+        phones(127);
+        check("... and so is the one of SHIFT + CUE", did(() => DJMT1["tap" + deck](0, note + 64, 0, 0x90)).split(",").includes(g + "wax_listen0"));
+        check("... SHIFT + CUE itself is none", !did(() => { DJMT1["tap" + deck](0, note + 64, 127, 0x90); }).includes("wax_listen1"));
+    }
+    active();
+    check("with ACTIVE lit a pad plays for as long as it is held", did(() => b1.pad(127)).includes(b1.s + "cue_gotoandplay1"));
+    b1.pad(0);
+    DJMT1.phonesB(0, 48, 127, 0x90);
+    check("... but not with a headphone CUE held: that is for listening as well", did(() => tap(b1)) === b1.s + "wax_pad1," + b1.s + "wax_pad0");
+    set("[Wax]", { listen: 0 });
+    check("... unless that is switched off", did(() => b1.pad(127)).includes(b1.s + "cue_gotoandplay1"));
+    b1.pad(0);
+    set("[Wax]", { listen: 1 });
+    DJMT1.phonesB(0, 48, 0, 0x90);
+    check("... nor after it was let go of", did(() => b1.pad(127)).includes(b1.s + "cue_gotoandplay1"));
+    b1.pad(0);
+    active();
+
     // SHIFT + AUTO LOOP and SHIFT + ACTIVE among the samplers stay what they are.
     set("[Wax]", { take: 1 });
     eight.forEach((b) => set(b.s, nothingIn));
@@ -1254,7 +1289,9 @@ if (DJMT1.wax && !noTake) {
     // The next start of Mixxx: it is on already.
     set(G, { wax_mixer_fader: 0 });
     set(GB, { wax_mixer_fader: 0 });
+    DJMT1.phonesA(0, 47, 127, 0x90);
     DJMT1.shutdownBanks();
+    check("a mapping that ends lets go of the headphone CUE", values[key(G, "wax_listen")] === 0);
     check("a mapping that ends takes back where the faders are: nobody says any more when they are moved",
         values[key(G, "wax_mixer_fader")] === -1 && values[key(GB, "wax_mixer_fader")] === -1);
     connections.length = 0;
@@ -1263,9 +1300,10 @@ if (DJMT1.wax && !noTake) {
     lamps(eight, 0);
     lamps([b2], 1);
     const next = load();
-    set(G, { wax_mixer_fader: 0 });
+    set(G, { wax_mixer_fader: 0, wax_listen: 1 });
     set(GB, { wax_mixer_fader: 0.5 });
     const said = did(() => next.initBanks());
+    check("... and one that starts does not take it to be held", values[key(G, "wax_listen")] === 0);
     check("a mapping that starts does not know where the mixer's faders are, and says so: one was down, for split cue",
         values[key(G, "wax_mixer_fader")] === -1 && values[key(GB, "wax_mixer_fader")] === -1);
     check("... and nothing else of the mixer, nor presses a button", !/wax_mixer_trim|wax_pad/.test(said));

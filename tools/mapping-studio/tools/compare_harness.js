@@ -21,7 +21,7 @@ let state = seedAt > 0 ? Number(process.argv[seedAt + 1]) : 20261231;
 const STEPS = 30000;
 
 // The controls that only AFTER knows, and a Mixxx whose buttons can take.
-const NEW = /,(take|wax_pad(_\w+)?|wax_mixer_\w+)\b/;
+const NEW = /,(take|listen|wax_listen|wax_pad(_\w+)?|wax_mixer_\w+)\b/;
 
 function random() {     // mulberry32
     state = (state + 0x6D2B79F5) | 0;
@@ -140,7 +140,7 @@ function both(what, fn) {
 }
 
 // As it starts AFTER asks for the switch as well, and follows it if there is one. And it says that it
-// does not know where the mixer's faders are. That is all.
+// does not know where the mixer's faders are, and that nobody holds a headphone CUE. That is all.
 before.script.init("compare", false);
 after.script.init("compare", false);
 {
@@ -162,6 +162,7 @@ after.script.init("compare", false);
         : ["connect [Wax],take", "connect [Wax],throw", "connect [Wax],enabled"]
             .concat([1, 2, 3, 4, 5, 6, 7, 8].map((n) => "connect [Sampler" + n + "],wax_pad_lamp"))
             .concat([1, 2].map((n) => "set [Channel" + n + "],wax_mixer_fader -1"))
+            .concat([1, 2].map((n) => "set [Channel" + n + "],wax_listen 0"))
             .concat("get [Wax],take");
     if (more.slice().sort().join() !== expected.slice().sort().join()) {
         console.log("FAIL the start: it should ask for\n    " + expected.join("\n    ") + "\n  more than before, and does so for\n    " + more.join("\n    "));
@@ -177,7 +178,7 @@ const bound = fs.readFileSync(xmlPath, "utf8").split("<control>").slice(1).map((
 }).filter((b) => /^DJMT1\./.test(b.key));
 const known = bound.filter((b) => before.script[b.name]);
 const others = [...new Set(bound.filter((b) => !before.script[b.name]).map((b) => b.name))];
-const pads = known.filter((b) => /^(hotcue|sampler|bank|mixer|auto_loop|loop|cue|tap)/.test(b.name));
+const pads = known.filter((b) => /^(hotcue|sampler|bank|mixer|auto_loop|loop|cue|tap|phones)/.test(b.name));
 
 // What changes in Mixxx by itself, or on the screen.
 const changes = [
