@@ -292,6 +292,25 @@ engine.setValue(...C(1), 0);
 check("no knob of that deck turns a filter any more: the loop's is off too",
     filterOf(L(2)) === 0.5 && filterOf(Q(1)) === 0.5);
 
+// What the knob did while it was for something else counts, and so does what became of the filter.
+engine.setValue(...C(1), 2);
+partsOf(0);
+DJMT1.fx1Mix(0, 0, 64);
+press("fx1Select2");
+DJMT1.fx1Mix(0, 0, 115);
+press("fx1Select1");
+partsOf(4);
+DJMT1.fx1Mix(0, 0, 114);
+check("turned as another unit's knob meanwhile, it still waits for it", filterOf(L(4)) === 0.5);
+DJMT1.fx1Mix(0, 0, 25);
+check("... until it has come by", filterOf(L(4)) === DJMT1.fxKnob(25));
+partsOf(0);
+engine.setParameter(L(4), "super1", 0.5);
+partsOf(4);
+DJMT1.fx1Mix(0, 0, 26);
+check("the pad was emptied, and has another loop now: its filter waits for the knob again",
+    filterOf(L(4)) === 0.5);
+
 DJMT1.fxLedsOff();
 check("shutdown: every FX light off",
     [F1, F2].every((d) => d.selectLeds.concat([d.onLed], d.slotLeds)

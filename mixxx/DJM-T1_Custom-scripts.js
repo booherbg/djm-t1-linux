@@ -1879,9 +1879,10 @@ DJMT1.fxFilterGroup = function (s) {
 };
 
 // A filter is where the knob is as long as the knob is for that one only.
-// Coming from another one it has to come by where this one was left, or a
-// step or three beside that. Here by section: the group, whether it waits,
-// and where the knob is.
+// Coming from another one it has to come by where this one is, or a step or
+// three beside that, and so it has if a loop's is not where the knob left it:
+// that is another loop by now. Here by section: the group, whether it waits,
+// where the knob is, and where it left the loop's filter.
 DJMT1.fxFilterAt = [];
 DJMT1.FX_FILTER_NEAR = 0.03;
 // The loops' filters that somebody has turned, and with which section's knob.
@@ -1892,21 +1893,23 @@ DJMT1.fxTurnLoopFilter = function (s, position) {
     var g = DJMT1.fxFilterGroup(s);
     var before = at.position;
     at.position = position;
-    if (g !== at.group) {
+    var there = engine.getParameter(g, "super1");
+    var isLoops = g !== DJMT1.FX_SECTIONS[s].filter;
+    if (g !== at.group || (isLoops && Math.abs(there - at.left) > 0.001)) {
         at.group = g;
         at.waits = true;
     }
     if (at.waits) {
-        var there = engine.getParameter(g, "super1");
         if (Math.abs(position - there) > DJMT1.FX_FILTER_NEAR
             && !((before - there) * (position - there) <= 0)) {
             return true;
         }
         at.waits = false;
     }
-    if (g === DJMT1.FX_SECTIONS[s].filter) {
+    if (!isLoops) {
         return false;
     }
+    at.left = position;
     DJMT1.fxLoopFilters[g] = s;
     engine.setValue(g, "enabled", 1);
     engine.setParameter(g, "super1", position);
@@ -2084,6 +2087,7 @@ DJMT1.fxTurnMix = function (s, value) {
         DJMT1.fxTurnFilter(s, DJMT1.fxKnob(value));
         return;
     }
+    DJMT1.fxFilterAt[s].position = DJMT1.fxKnob(value);
     engine.setParameter(DJMT1.fxUnit(s), k, DJMT1.fxKnob(value));
 };
 

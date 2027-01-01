@@ -127,10 +127,10 @@ def _knob_choice(section, units):
 
 def _loop_filter_js(p, table):
     """The knob that can be for a loop's filter: what it does, what is asked at the start, as
-    that knob is turned, and as it is not for filters any more. All of it is added to what
-    there is without it."""
+    that knob is turned, as it is turned for something else, and as it is not for filters any
+    more. All of it is added to what there is without it."""
     if not any("filterLoop" in t for t in table):
-        return [], [], [], []
+        return [], [], [], [], []
     functions = [
         "// The filter that section s's knob turns: its deck's own, or that of the",
         "// loop whose parts the deck's buttons are, if that is wanted.",
@@ -142,9 +142,10 @@ def _loop_filter_js(p, table):
         "};",
         "",
         "// A filter is where the knob is as long as the knob is for that one only.",
-        "// Coming from another one it has to come by where this one was left, or a",
-        "// step or three beside that. Here by section: the group, whether it waits,",
-        "// and where the knob is.",
+        "// Coming from another one it has to come by where this one is, or a step or",
+        "// three beside that, and so it has if a loop's is not where the knob left it:",
+        "// that is another loop by now. Here by section: the group, whether it waits,",
+        "// where the knob is, and where it left the loop's filter.",
         f"{p}.fxFilterAt = [];",
         f"{p}.FX_FILTER_NEAR = 0.03;",
         "// The loops' filters that somebody has turned, and with which section's knob.",
@@ -155,21 +156,23 @@ def _loop_filter_js(p, table):
         f"    var g = {p}.fxFilterGroup(s);",
         "    var before = at.position;",
         "    at.position = position;",
-        "    if (g !== at.group) {",
+        '    var there = engine.getParameter(g, "super1");',
+        f"    var isLoops = g !== {p}.FX_SECTIONS[s].filter;",
+        "    if (g !== at.group || (isLoops && Math.abs(there - at.left) > 0.001)) {",
         "        at.group = g;",
         "        at.waits = true;",
         "    }",
         "    if (at.waits) {",
-        '        var there = engine.getParameter(g, "super1");',
         f"        if (Math.abs(position - there) > {p}.FX_FILTER_NEAR",
         "            && !((before - there) * (position - there) <= 0)) {",
         "            return true;",
         "        }",
         "        at.waits = false;",
         "    }",
-        f"    if (g === {p}.FX_SECTIONS[s].filter) {{",
+        "    if (!isLoops) {",
         "        return false;",
         "    }",
+        "    at.left = position;",
         f"    {p}.fxLoopFilters[g] = s;",
         '    engine.setValue(g, "enabled", 1);',
         '    engine.setParameter(g, "super1", position);',
@@ -203,8 +206,9 @@ def _loop_filter_js(p, table):
         "            return;",
         "        }",
     ]
+    other = [f"    {p}.fxFilterAt[s].position = {p}.fxKnob(value);"]
     leave = [f"            {p}.fxFreeLoops(s);"]
-    return functions, start, turn, leave
+    return functions, start, turn, other, leave
 
 
 def _table(profile):
@@ -252,7 +256,8 @@ def generate(profile, prefix):
     if not table:
         return []
     p = prefix
-    loop_filter, loop_filter_start, loop_filter_turn, loop_filter_leave = _loop_filter_js(p, table)
+    (loop_filter, loop_filter_start, loop_filter_turn, loop_filter_other,
+     loop_filter_leave) = _loop_filter_js(p, table)
     out = [
         "// ---------------------------------------------------------------",
         "// FX sections: each switches between effect units.",
@@ -476,6 +481,7 @@ def generate(profile, prefix):
         f"        {p}.fxTurnFilter(s, {p}.fxKnob(value));",
         "        return;",
         "    }",
+        *loop_filter_other,
         f"    engine.setParameter({p}.fxUnit(s), k, {p}.fxKnob(value));",
         "};",
         "",
