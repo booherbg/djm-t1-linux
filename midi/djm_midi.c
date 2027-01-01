@@ -17,12 +17,17 @@
 // Mixxx (or aseqdump, or anything reading ALSA seq) sees an ordinary MIDI
 // controller. Run it, then connect the port in Mixxx.
 //
+// SHIFT itself sends no MIDI, so that is read from the HID reports: note 127 on channel 16, which
+// the mixer does not use, is on while SHIFT is, held down or locked by two quick presses.
+//
 //   Build:  make            (needs libusb-1.0 and alsa-lib)
 //   Run:    ./djm_midi      (needs device access; see ../udev/)
 //   Flags:  -v  print every MIDI message   --hid-probe  print changed HID reports
 //           --no-audio / --no-hid  (diagnostics)
 //
 // SPDX-License-Identifier: MIT
+#include "djm_hid.h"
+
 #include <libusb-1.0/libusb.h>
 #include <alsa/asoundlib.h>
 #include <stdio.h>
@@ -161,8 +166,20 @@ static void LIBUSB_CALL midi_cb(struct libusb_transfer *t) {
     } else if (t->status == LIBUSB_TRANSFER_NO_DEVICE) { do_quit = 1; return; }
     if (running && !do_quit) libusb_submit_transfer(t);
 }
+// Whoever listens learns of it as it changes, and once at the start.
+static void tell_shift(const unsigned char *report, int len) {
+    static int told = -1;
+    const int is_on = djm_hid_shift(report, len);
+    if (is_on < 0 || is_on == told) return;
+    told = is_on;
+    const unsigned char note[3] = {0x9f, 0x7f, is_on ? 0x7f : 0x00};
+    if (verbose) { printf("SHIFT: %s\n", is_on ? "on" : "off"); fflush(stdout); }
+    emit_midi(note, 3);
+}
+
 static void LIBUSB_CALL hid_cb(struct libusb_transfer *t) {
     if (t->status == LIBUSB_TRANSFER_NO_DEVICE) { do_quit = 1; return; }
+    if (t->status == LIBUSB_TRANSFER_COMPLETED) tell_shift(t->buffer, t->actual_length);
     if (hid_probe && t->status == LIBUSB_TRANSFER_COMPLETED && t->actual_length > 0) {
         int len = t->actual_length;
         if (!have_last_hid || memcmp(last_hid, t->buffer, len) != 0) {

@@ -47,7 +47,29 @@ Example (report `0x09`, one fader moving at bytes [6,7] while [4,5] hold `0x02d3
 09 00 00 00  d3 02 fa 03  ...                          (near full scale, 1018)
 ```
 
-The complete field-to-control assignment (which report/offset is which physical
+Known since an evening of playing on deck B whose MIDI and HID were both logged
+(1 January 2027; the two agree in every one of some thousand messages):
+
+| Report | Bytes | What it is |
+|---|---|---|
+| `0x01`, `0x02` | 2, bit 0 | SHIFT is on: held down, or locked by two quick presses. The two look the same. MIDI has no message for it. `0x06` has it too. |
+| `0x02` | 3 | buttons: `0x40` CUE B, `0x04` AUTO LOOP B push |
+| `0x02` | 5 | buttons: `0x80` HOT CUE 1 B (in hot cue mode) |
+| `0x02` | 8 | AUTO LOOP B, turned: a counter |
+| `0x07` | 10 | the same with SHIFT |
+| `0x0b` | 4 | HOT CUE 1 to 4 B in sampler mode: `0x80` `0x40` `0x20` `0x10`; with SHIFT `0x08` `0x04` `0x02` `0x01` |
+| `0x80` | 2 | SELECT B: `0x40`; with SHIFT `0x10`. Only while it is pressed: no report says which of its two layers the mixer is at. |
+| `0x05` | 4, 6, 7 | FX2 DRY/WET, FX2-2 and FX2-3 LEVEL, 8 bits: twice what MIDI says. So 5 is FX2-1. |
+| `0x09` | 6, 7 | the CH2 fader, 10 bits. It comes with CH2 dark as well, when MIDI says nothing. |
+| `0x03` | 14, 15 | a knob, 10 bits: not known which |
+| `0x08` | 5, 9, 13 | knobs, 8 bits: not known which |
+| `0x07` | 4 | something that trembles by itself, by 1 or 2 of 255 |
+
+A report comes as something in it changes, and holds the rest of its fields too.
+`djm_midi` tells SHIFT to whoever listens to its port: note 127 on channel 16
+(`midi/djm_hid.h`).
+
+The rest of the field-to-control assignment (which report/offset is which physical
 fader, EQ band, filter, crossfader, headphone mix) still needs a **per-control
 capture**. The bridge has a `--hid-probe` mode that prints each HID report as it
 changes, so this is one command plus moving controls:

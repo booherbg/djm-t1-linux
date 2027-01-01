@@ -33,7 +33,7 @@ describe() {
         pitools)    echo "dvs-health and dvs-golden, their parsers and kiosk handling" ;;
         tcline)     echo "tcline (timecode decoder) compiles cleanly" ;;
         bpm)        echo "djmt1-bpm (tempo and key of a playing record), on synthetic drums, chords, noise and timecode" ;;
-        bridge)     echo "djm_midi (MIDI bridge) compiles cleanly" ;;
+        bridge)     echo "djm_midi (MIDI bridge): what it reads from HID reports, and that it compiles cleanly" ;;
         shell)      echo "shell scripts parse (bash -n / sh -n)" ;;
         shellcheck) echo "shellcheck finds no errors" ;;
         skin)       echo "skin colour files are what generate.py makes" ;;
@@ -146,12 +146,13 @@ step_bpm() {
 
 step_bridge() {
     local cc=${CC:-cc} flags
+    $cc -O2 -Wall -Wextra -o "$TMP/test_hid" "$HERE/midi/test_hid.c" 2>&1 && "$TMP/test_hid" || return 1
     if have pkg-config && pkg-config --exists alsa libusb-1.0 2>/dev/null; then
         flags=$(pkg-config --cflags alsa libusb-1.0)
     elif [ -f /usr/include/alsa/asoundlib.h ] && [ -f /usr/include/libusb-1.0/libusb.h ]; then
         flags=""
     else
-        skip_because "needs the ALSA and libusb headers (Linux only: libasound2-dev libusb-1.0-0-dev)"; return
+        echo "(djm_midi.c itself is not compiled: that needs the ALSA and libusb headers, libasound2-dev and libusb-1.0-0-dev)"; return
     fi
     $cc -O2 -Wall -Wextra -fsyntax-only $flags "$DJM_DIR/midi/djm_midi.c" 2>&1 || return 1
     echo "djm_midi.c compiles (with midi/Makefile's flags)"

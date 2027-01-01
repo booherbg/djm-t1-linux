@@ -47,7 +47,7 @@ tests/run-offline.sh -v           # with each check's own output
 | `pitools` | `dvs-health`'s parsers; `dvs-golden` against a fake kiosk: every way out resumes the supervisor, and the restart flag is left only when Mixxx was asked to close |
 | `tcline` | the timecode decoder compiles against the Mixxx checkout's xwax with no warnings |
 | `bpm` | `bpm/djmt1_bpm.c` compiles with no warnings and, on synthetic audio, reads a drum pattern's tempo, follows a pitch change, holds through a breakdown, and gives silence, surface noise and a control record's tone no tempo; with `--key`, reads the key and tuning of synthetic chords, follows a pitch change to the next key, and gives silence, noise, drums alone and timecode no key |
-| `bridge` | `djm_midi.c` compiles (Linux only: it needs the ALSA and libusb headers; skipped on a Mac) |
+| `bridge` | what `djm_midi` reads from the mixer's HID reports; and that it compiles (that only on Linux, with the ALSA and libusb headers) |
 | `shell` | every shell script in both repositories parses |
 | `shellcheck` | shellcheck finds no errors (skipped if it is not installed: `brew install shellcheck`) |
 | `skin` | the skin's generated colour files are what `skin/tools/generate.py` makes |

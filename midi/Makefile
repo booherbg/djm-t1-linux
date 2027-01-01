@@ -8,7 +8,7 @@ PW_LIBS   = $(shell pkg-config --libs libpipewire-0.3 2>/dev/null)
 
 all: djm_midi
 
-djm_midi: djm_midi.c
+djm_midi: djm_midi.c djm_hid.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 
 # Unified daemon: audio (PipeWire) + MIDI (ALSA seq) in one process.
