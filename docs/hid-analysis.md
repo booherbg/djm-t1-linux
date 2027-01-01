@@ -67,7 +67,8 @@ Known since an evening of playing on deck B whose MIDI and HID were both logged
 
 A report comes as something in it changes, and holds the rest of its fields too.
 `djm_midi` tells SHIFT to whoever listens to its port: note 127 on channel 16
-(`midi/djm_hid.h`).
+(`midi/djm_hid.h`), and again every two seconds while it is on, for a Mixxx that
+was started meanwhile.
 
 The rest of the field-to-control assignment (which report/offset is which physical
 fader, EQ band, filter, crossfader, headphone mix) still needs a **per-control

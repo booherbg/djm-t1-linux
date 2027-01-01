@@ -18,7 +18,8 @@
 // controller. Run it, then connect the port in Mixxx.
 //
 // SHIFT itself sends no MIDI, so that is read from the HID reports: note 127 on channel 16, which
-// the mixer does not use, is on while SHIFT is, held down or locked by two quick presses.
+// the mixer does not use, is on while SHIFT is, held down or locked by two quick presses. It is
+// sent again every two seconds for as long as that.
 //
 //   Build:  make            (needs libusb-1.0 and alsa-lib)
 //   Run:    ./djm_midi      (needs device access; see ../udev/)
@@ -34,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <time.h>
 
 #define VID 0x08e4
 #define PID 0x015e
@@ -166,20 +168,28 @@ static void LIBUSB_CALL midi_cb(struct libusb_transfer *t) {
     } else if (t->status == LIBUSB_TRANSFER_NO_DEVICE) { do_quit = 1; return; }
     if (running && !do_quit) libusb_submit_transfer(t);
 }
-// Whoever listens learns of it as it changes, and once at the start.
-static void tell_shift(const unsigned char *report, int len) {
+static int shift = -1;   // as the last report had it that says so
+static void tell_shift(void) {
     static int told = -1;
-    const int is_on = djm_hid_shift(report, len);
-    if (is_on < 0 || is_on == told) return;
-    told = is_on;
-    const unsigned char note[3] = {0x9f, 0x7f, is_on ? 0x7f : 0x00};
-    if (verbose) { printf("SHIFT: %s\n", is_on ? "on" : "off"); fflush(stdout); }
+    static struct timespec at;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const long ms = (now.tv_sec - at.tv_sec) * 1000L + (now.tv_nsec - at.tv_nsec) / 1000000L;
+    if (!djm_shift_is_due(shift, told, ms)) return;
+    if (verbose && shift != told) { printf("SHIFT: %s\n", shift ? "on" : "off"); fflush(stdout); }
+    told = shift;
+    at = now;
+    const unsigned char note[3] = {0x9f, 0x7f, shift ? 0x7f : 0x00};
     emit_midi(note, 3);
 }
 
 static void LIBUSB_CALL hid_cb(struct libusb_transfer *t) {
     if (t->status == LIBUSB_TRANSFER_NO_DEVICE) { do_quit = 1; return; }
-    if (t->status == LIBUSB_TRANSFER_COMPLETED) tell_shift(t->buffer, t->actual_length);
+    if (t->status == LIBUSB_TRANSFER_COMPLETED) {
+        const int said = djm_hid_shift(t->buffer, t->actual_length);
+        if (said >= 0) shift = said;
+        tell_shift();
+    }
     if (hid_probe && t->status == LIBUSB_TRANSFER_COMPLETED && t->actual_length > 0) {
         int len = t->actual_length;
         if (!have_last_hid || memcmp(last_hid, t->buffer, len) != 0) {
@@ -280,6 +290,7 @@ int main(int argc, char **argv) {
     while (!do_quit) {
         struct timeval tv = {0, 30000}; libusb_handle_events_timeout(ctx, &tv);
         drain_seq_input();   // forward any Mixxx -> device MIDI (LEDs)
+        tell_shift();
     }
 
     // ---- teardown ----

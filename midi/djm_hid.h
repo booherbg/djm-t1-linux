@@ -11,4 +11,11 @@ static inline int djm_hid_shift(const unsigned char *report, int len) {
     return len > 2 && (report[0] == 0x01 || report[0] == 0x02) ? report[2] & 0x01 : -1;
 }
 
+// Whoever listens learns of it as it changes. And while it is on they are told again now and then:
+// it can stay on for as long as somebody likes, and Mixxx may have been started since.
+#define DJM_SHIFT_AGAIN_MS 2000
+static inline int djm_shift_is_due(int is_on, int told, long ms_since) {
+    return is_on != told || (is_on == 1 && ms_since >= DJM_SHIFT_AGAIN_MS);
+}
+
 #endif
