@@ -193,7 +193,8 @@ DJMT1.initBanks = function () {
         DJMT1.rollHeld[i] = [];
         DJMT1.mixer[i] = [1, 1];
         DJMT1.samplerHeld[i] = [];
-        DJMT1.sliceHeld[i] = [];
+        DJMT1.waxHeld[i] = [];
+        DJMT1.waxLetGoAt[i] = [];
         DJMT1.padHeld[i] = [];
         DJMT1.letGoAt[i] = [];
         DJMT1.sticks[i] = [];
@@ -291,11 +292,14 @@ DJMT1.connectBank = function (i) {
     }
     engine.makeConnection(d.group, "loop_enabled",
         function () { DJMT1.paintBank(i); });
-    ["wax_can_count", "wax_can_slice"].forEach(function (k) {
+    ["wax_can_count", "wax_can_slice", "wax_can_cue"].forEach(function (k) {
         engine.makeConnection(d.group, k, function () { DJMT1.paintBank(i); });
     });
     ["wax_count", "wax_slice"].forEach(function (k) {
         engine.makeConnection(d.group, k, function () { DJMT1.paintCount(i); });
+    });
+    d.hotcues.forEach(function (_note, p) {
+        engine.makeConnection(d.group, DJMT1.cueLamp(p), function () { DJMT1.paintLamp(i, p); });
     });
     if (d.cueLed !== null) {
         engine.makeConnection(d.group, "cue_indicator", function () { DJMT1.paintCue(i); });
@@ -326,13 +330,33 @@ DJMT1.paintCue = function (i) {
     midi.sendShortMsg(0x90 | d.channel, d.cueLed, on ? 0x7F : 0x00);
 };
 
-// The hot cue lights show the beat that is heard. Returns whether they do.
+// While the hot cue buttons keep loops, the deck says which of their lights are on.
+DJMT1.cueLamp = function (pad) {
+    return "wax_cue_" + (pad + 1) + "_lamp";
+};
+
+DJMT1.paintLamp = function (i, pad) {
+    var d = DJMT1.BANKS[i];
+    if (DJMT1.stays[i]) {
+        return;         // it is the loops'
+    }
+    if (DJMT1.wax(d.group, "cue")) {
+        var on = engine.getValue(d.group, DJMT1.cueLamp(pad)) > 0;
+        midi.sendShortMsg(0x90 | d.channel, d.hotcues[pad], on ? 0x7F : 0x00);
+    }
+};
+
+// Otherwise they show the beat that is heard. Returns whether they do either.
 DJMT1.paintCount = function (i) {
     var d = DJMT1.BANKS[i];
     var count = DJMT1.beatHeard(d.group);
     DJMT1.paintCue(i);
     if (DJMT1.stays[i]) {
         return true;    // these lights are the loops'
+    }
+    if (DJMT1.wax(d.group, "cue")) {
+        d.hotcues.forEach(function (_note, p) { DJMT1.paintLamp(i, p); });
+        return true;
     }
     if (count < 0) {
         return false;
@@ -370,28 +394,42 @@ DJMT1.paintBank = function (i) {
 // moment. So each of them leads here, and what the button has been holding down ends, whatever that
 // was. Nothing goes on with no finger on it.
 DJMT1.letGo = function (i, pad) {
-    DJMT1.sliceRelease(i, pad);
+    DJMT1.waxLetGo(i, pad);
     DJMT1.padRelease(i, pad);
     DJMT1.samplerRelease(i, pad);
     DJMT1.hotcueRelease(i, pad);
     DJMT1.rollPress(i, pad, 0);
 };
 
-// --- the beats of a loop, out of turn ----------------------------
+// --- the loops of a record, and their beats ----------------------
 //
-// While a loop of a record plays, the four hot cue buttons are its beats. What a press does with
-// them is chosen on the options page, and Mixxx does it.
-DJMT1.sliceHeld = [];     // per deck: those that are held down
+// On thru the four hot cue buttons keep the loops of the record and bring them in again, and while
+// one plays they are its beats, too. What a press means depends on how long it is, and on what
+// there is: so the deck is only told of the button, and Mixxx does the rest. Which of it there is
+// is chosen on the options page.
+DJMT1.waxHeld = [];       // per deck: what the deck has been told of those that are held down
+DJMT1.waxLetGoAt = [];    // ... and when they were let go of
 
-DJMT1.slicePress = function (i, pad) {
-    DJMT1.sliceHeld[i][pad] = true;
-    engine.setValue(DJMT1.BANKS[i].group, "wax_slice_" + (pad + 1), 1);
+// A button that sticks is pressed twice with one finger: again 4 to 44 ms after it was let go of, as
+// measured on an evening of playing, when nobody's finger was faster than 63 ms.
+DJMT1.stickyMs = 50;
+
+DJMT1.waxHold = function (i, pad, what) {
+    var sticks = Date.now() - DJMT1.waxLetGoAt[i][pad] < DJMT1.stickyMs;
+    DJMT1.waxLetGo(i, pad);
+    if (sticks) {
+        return;
+    }
+    DJMT1.waxHeld[i][pad] = what + (pad + 1);
+    engine.setValue(DJMT1.BANKS[i].group, DJMT1.waxHeld[i][pad], 1);
 };
 
-DJMT1.sliceRelease = function (i, pad) {
-    if (DJMT1.sliceHeld[i][pad]) {
-        DJMT1.sliceHeld[i][pad] = false;
-        engine.setValue(DJMT1.BANKS[i].group, "wax_slice_" + (pad + 1), 0);
+DJMT1.waxLetGo = function (i, pad) {
+    var held = DJMT1.waxHeld[i][pad];
+    if (held) {
+        DJMT1.waxHeld[i][pad] = "";
+        DJMT1.waxLetGoAt[i][pad] = Date.now();
+        engine.setValue(DJMT1.BANKS[i].group, held, 0);
     }
 };
 
@@ -409,8 +447,10 @@ DJMT1.hotcuePress = function (i, pad, value) {
         return;
     }
     if (DJMT1.onThru(d.group)) {
-        if (DJMT1.wax(d.group, "slice")) {
-            DJMT1.slicePress(i, pad);
+        if (DJMT1.wax(d.group, "cue")) {
+            DJMT1.waxHold(i, pad, "wax_cue_");
+        } else if (DJMT1.wax(d.group, "slice")) {
+            DJMT1.waxHold(i, pad, "wax_slice_");
         } else if (DJMT1.wax(d.group, "count")) {
             // This beat is number so and so.
             engine.setValue(d.group, "wax_count_set", pad + 1);
@@ -437,7 +477,9 @@ DJMT1.hotcueClear = function (i, pad, value) {
     }
     var d = DJMT1.BANKS[i];
     if (DJMT1.onThru(d.group)) {
-        if (pad < DJMT1.WAX_FIXES.length) {
+        if (DJMT1.wax(d.group, "cue")) {
+            DJMT1.waxHold(i, pad, "wax_cue_shift_");
+        } else if (pad < DJMT1.WAX_FIXES.length) {
             DJMT1.waxPress(d.group, "count", DJMT1.WAX_FIXES[pad]);
         } else if (engine.getValue(d.group, "wax_live_ready") > 0) {
             // An experiment: the record without its vocals, and all of it again.
@@ -848,9 +890,6 @@ DJMT1.selectPress = function (i, value) {
     DJMT1.stay(i, leaves && !DJMT1.isSampler[i]);
 };
 
-// A button that sticks is pressed twice with one finger: again 4 to 44 ms after it was let go of, as
-// measured on an evening of playing, when nobody's finger was faster than 63 ms.
-DJMT1.stickyMs = 50;
 DJMT1.letGoAt = [];       // per deck: when each button was
 DJMT1.sticks = [];        // ... and those that are down for that reason, which is nobody's press
 

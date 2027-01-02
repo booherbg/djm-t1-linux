@@ -186,13 +186,16 @@ const changes = [
     ["[Wax],throw", [0, 1, 1]], ["[Wax],enabled", [0, 1, 1]],
 ];
 for (const deck of ["[Channel1]", "[Channel2]"]) {
-    for (const k of ["track_loaded", "passthrough", "wax_can_loop", "wax_can_count", "wax_can_slice", "wax_can_throw", "cue_indicator", "loop_enabled"]) {
+    for (const k of ["track_loaded", "passthrough", "wax_can_loop", "wax_can_count", "wax_can_slice", "wax_can_cue", "wax_can_throw", "cue_indicator", "loop_enabled"]) {
         changes.push([deck + "," + k, [0, 1, 1]]);
     }
     changes.push([deck + ",wax_throwing", [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]], [deck + ",wax_loop_state", [0, 1, 2, 5]],
         [deck + ",wax_count", [1, 2, 3, 4]], [deck + ",wax_slice", [0, 1, 2, 3, 4]]);
     for (let n = 1; n <= 8; n++) {
         changes.push([deck + ",hotcue_" + n + "_status", [0, 1]]);
+    }
+    for (let n = 1; n <= 4; n++) {
+        changes.push([deck + ",wax_cue_" + n + "_lamp", [0, 1]]);
     }
 }
 for (let n = 1; n <= 8; n++) {
@@ -224,7 +227,7 @@ both("the end", (w) => w.script.shutdown());
 
 // Whether there has been enough to compare.
 const wanted = ["LoadSelectedTrack", "cue_gotoandplay", "cue_gotoandstop", "play", "playposition", "eject", "wax_throw", "wax_throw_level",
-    "wax_beats_half", "repeat", "wax_slice_1", "wax_count_set", "hotcue_1_activate", "hotcue_1_cueloop", "beatlooproll_0.25_activate"];
+    "wax_beats_half", "repeat", "wax_slice_1", "wax_cue_1", "wax_cue_shift_1", "wax_count_set", "hotcue_1_activate", "hotcue_1_cueloop", "beatlooproll_0.25_activate"];
 const never = wanted.filter((k) => !seen[k]);
 if (never.length) {
     console.log("FAIL never written, so not compared: " + never.join(", "));

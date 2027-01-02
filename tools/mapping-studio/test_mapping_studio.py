@@ -577,7 +577,7 @@ class TestPadsThatTake(unittest.TestCase):
                            "tools", "compare_harness.js")
     # What such a script says, and no other one does.
     WORDS = ("wax_pad", "wax_mixer", '"take"', "takes()", "hasTake", "wax_parts_of", "selectPress",
-             "wax_listen", "wax_pad_shift", "padSays", ".stays[", "stickyMs")
+             "wax_listen", "wax_pad_shift", "padSays", ".stays[", "sticks[")
 
     def scripts(self):
         """Without them and with them, and the mapping."""

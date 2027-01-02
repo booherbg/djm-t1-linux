@@ -584,6 +584,93 @@ if (DJMT1.wax) {
     engine.setValue(G, "track_loaded", 0);
 }
 
+// ... and they keep such loops, if the deck says so: then it decides what a press means.
+if (DJMT1.wax) {
+    const can = (cue, slice) => {
+        engine.setValue(G, "wax_can_loop", 1);
+        engine.setValue(G, "wax_can_count", 1);
+        engine.setValue(G, "wax_can_slice", slice);
+        engine.setValue(G, "wax_can_cue", cue);
+    };
+    const all = () => writes.filter((w) => w[0] === G).map((w) => w[1] + " " + w[2]).join();
+    const lit = () => A.hotcues.map((note) => (leds[note] ? 1 : 0)).join("");
+    const cue = (n, v) => DJMT1["hotcueA" + n](0, A.hotcues[n - 1], v, 0x90);
+    const shifted = (n, v) => DJMT1["hotcueA" + n + "Clear"](0, A.hotcues[n - 1] + 64, v, 0x90);
+    const lamps = (on) => [1, 2, 3, 4].forEach((n) => engine.setValue(G, "wax_cue_" + n + "_lamp", +on[n - 1]));
+    engine.setValue(G, "track_loaded", 1);
+    engine.setValue(G, "passthrough", 1);
+    engine.setValue(G, "wax_live_ready", 1);
+    lamps("1011");
+    engine.setValue(G, "wax_count", 2);
+    can(0, 0);
+    check("the cue buttons keep no loops: the lights count", lit() === "0100");
+    for (const slice of [0, 1]) {
+        can(1, slice);
+        check("they do: the lights are what the deck says", lit() === "1011");
+        engine.setValue(G, "wax_count", 1);
+        check("... and not which beat it is", lit() === "1011");
+        check("... which CUE's still says", leds[A.cueLed] === (slice ? 0 : 0x7F));
+        engine.setValue(G, "wax_count", 2);
+        lamps("1101");
+        check("... and they change as that does", lit() === "1101");
+        lamps("1011");
+        for (const n of [1, 2, 3, 4]) {
+            writes.length = 0;
+            cue(n, 127);
+            check("a press on " + n + " is for the deck, and nothing else happens", all() === "wax_cue_" + n + " 1");
+            cue(n, 0);
+            check("... and so is letting go", all() === "wax_cue_" + n + " 1,wax_cue_" + n + " 0");
+            writes.length = 0;
+            shifted(n, 127);
+            shifted(n, 0);
+            check("... and with SHIFT", all() === "wax_cue_shift_" + n + " 1,wax_cue_shift_" + n + " 0");
+        }
+    }
+    // SHIFT comes or goes, or SELECT, while a button is held: that button is let go of.
+    for (const [how, note, fn] of [["with SHIFT", A.hotcues[1] + 64, "hotcueA2Clear"],
+        ["after SELECT", A.samplerPads[1], "samplerA2"], ["after SELECT, with SHIFT", A.samplerPads[1] + 64, "samplerA2Eject"]]) {
+        writes.length = 0;
+        cue(2, 127);
+        DJMT1[fn](0, note, 0, 0x90);
+        DJMT1[fn](0, note, 0, 0x90);
+        check("... let go of " + how + ", and once", all() === "wax_cue_2 1,wax_cue_2 0");
+    }
+    writes.length = 0;
+    shifted(2, 127);
+    cue(2, 0);
+    check("... pressed with SHIFT and let go of without", all() === "wax_cue_shift_2 1,wax_cue_shift_2 0");
+    // Switched off, or off thru, while it is held.
+    cue(2, 127);
+    can(0, 1);
+    writes.length = 0;
+    cue(2, 0);
+    check("switched off while one is held: that one is let go of", all() === "wax_cue_2 0");
+    engine.setValue(G, "wax_slice", 3);
+    check("... and the lights are the loop's beats again", lit() === "0010");
+    writes.length = 0;
+    cue(2, 127);
+    cue(2, 0);
+    check("... and the buttons play them", all() === "wax_slice_2 1,wax_slice_2 0");
+    can(1, 1);
+    cue(1, 127);
+    shifted(3, 127);
+    writes.length = 0;
+    DJMT1.shutdownBanks();
+    check("the mapping ends while two are held: they are let go of",
+        writes.filter((w) => w[1].startsWith("wax_cue")).map((w) => w[1] + " " + w[2]).join() === "wax_cue_1 0,wax_cue_shift_3 0");
+    can(0, 0);
+    engine.setValue(G, "passthrough", 0);
+    writes.length = 0;
+    cue(2, 127);
+    cue(2, 0);
+    check("off thru they are the track's hot cues", all() === "hotcue_2_activate 1,hotcue_2_activate 0");
+    lamps("0000");
+    engine.setValue(G, "wax_slice", 0);
+    engine.setValue(G, "wax_count", 0);
+    engine.setValue(G, "wax_live_ready", 0);
+    engine.setValue(G, "track_loaded", 0);
+}
+
 // ... and its samplers: an empty button takes the loop that the deck makes of the record.
 if (DJMT1.wax) {
     const [S1, S2, S3] = A.samplers;
@@ -1221,6 +1308,26 @@ if (DJMT1.wax && !noTake) {
         at(10, () => ofB[1].pad(127)); at(60, () => ofB[1].pad(0));
     }) === [b2, b3, ofB[1]].map(told).join());
     check("... and the next press is one", did(() => tap(b2)) === told(b2));
+    // Also where the samplers' buttons take nothing: a loop that a hot cue button has kept would be let
+    // go of by the second one.
+    thru(1);
+    set(G, { wax_can_cue: 1 });
+    const cues = () => writes.filter((w) => w[1].startsWith("wax_cue_")).map((w) => w[1] + " " + w[2]).join();
+    for (const take of [1, 0]) {
+        set("[Wax]", { take });
+        writes.length = 0;
+        at(500, () => b2.cue(127)); at(90, () => b2.cue(0));
+        at(20, () => b2.cue(127)); at(60, () => b2.cue(0));
+        check("... and so it is on a hot cue button, the samplers' " + (take ? "taking" : "not") + " loops",
+            cues() === "wax_cue_2 1,wax_cue_2 0");
+        writes.length = 0;
+        at(500, () => b2.cue(127)); at(300, () => b2.cue(127)); at(60, () => b2.cue(0));
+        check("... if nobody has heard that it was let go of, the next press is one all the same",
+            cues() === "wax_cue_2 1,wax_cue_2 0,wax_cue_2 1,wax_cue_2 0");
+    }
+    set("[Wax]", { take: 1 });
+    set(G, { wax_can_cue: 0 });
+    thru(0);
     thru(1);
     check("... so it is for the hot cues", did(() => {
         at(500, () => b2.cue(127)); at(90, () => b2.cue(0));

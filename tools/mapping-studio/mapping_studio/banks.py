@@ -243,7 +243,8 @@ def generate(profile, prefix):
         *([] if not profile.data.get("thru_wax") else [
             f"        {prefix}.mixer[i] = [1, 1];",
             f"        {prefix}.samplerHeld[i] = [];",
-            f"        {prefix}.sliceHeld[i] = [];",
+            f"        {prefix}.waxHeld[i] = [];",
+            f"        {prefix}.waxLetGoAt[i] = [];",
         ]),
         *([f"        {prefix}.padHeld[i] = [];",
            f"        {prefix}.letGoAt[i] = [];",
@@ -353,11 +354,14 @@ def generate(profile, prefix):
         '    engine.makeConnection(d.group, "loop_enabled",',
         f"        function () {{ {prefix}.paintBank(i); }});",
         *([] if not profile.data.get("thru_wax") else [
-            '    ["wax_can_count", "wax_can_slice"].forEach(function (k) {',
+            '    ["wax_can_count", "wax_can_slice", "wax_can_cue"].forEach(function (k) {',
             f"        engine.makeConnection(d.group, k, function () {{ {prefix}.paintBank(i); }});",
             "    });",
             '    ["wax_count", "wax_slice"].forEach(function (k) {',
             f"        engine.makeConnection(d.group, k, function () {{ {prefix}.paintCount(i); }});",
+            "    });",
+            "    d.hotcues.forEach(function (_note, p) {",
+            f"        engine.makeConnection(d.group, {prefix}.cueLamp(p), function () {{ {prefix}.paintLamp(i, p); }});",
             "    });",
             "    if (d.cueLed !== null) {",
             f'        engine.makeConnection(d.group, "cue_indicator", function () {{ {prefix}.paintCue(i); }});',
@@ -390,7 +394,25 @@ def generate(profile, prefix):
             "    midi.sendShortMsg(0x90 | d.channel, d.cueLed, on ? 0x7F : 0x00);",
             "};",
             "",
-            "// The hot cue lights show the beat that is heard. Returns whether they do.",
+            "// While the hot cue buttons keep loops, the deck says which of their lights are on.",
+            f"{prefix}.cueLamp = function (pad) {{",
+            '    return "wax_cue_" + (pad + 1) + "_lamp";',
+            "};",
+            "",
+            f"{prefix}.paintLamp = function (i, pad) {{",
+            f"    var d = {prefix}.BANKS[i];",
+            *([] if not take else [
+                f"    if ({prefix}.stays[i]) {{",
+                "        return;         // it is the loops'",
+                "    }",
+            ]),
+            f'    if ({prefix}.wax(d.group, "cue")) {{',
+            f"        var on = engine.getValue(d.group, {prefix}.cueLamp(pad)) > 0;",
+            "        midi.sendShortMsg(0x90 | d.channel, d.hotcues[pad], on ? 0x7F : 0x00);",
+            "    }",
+            "};",
+            "",
+            "// Otherwise they show the beat that is heard. Returns whether they do either.",
             f"{prefix}.paintCount = function (i) {{",
             f"    var d = {prefix}.BANKS[i];",
             f"    var count = {prefix}.beatHeard(d.group);",
@@ -400,6 +422,10 @@ def generate(profile, prefix):
                 "        return true;    // these lights are the loops'",
                 "    }",
             ]),
+            f'    if ({prefix}.wax(d.group, "cue")) {{',
+            f"        d.hotcues.forEach(function (_note, p) {{ {prefix}.paintLamp(i, p); }});",
+            "        return true;",
+            "    }",
             "    if (count < 0) {",
             "        return false;",
             "    }",
@@ -455,8 +481,10 @@ def generate(profile, prefix):
         "        return;",
         "    }",
         *thru_guard(profile, prefix, "d.group", [
-            f'if ({prefix}.wax(d.group, "slice")) {{',
-            f"    {prefix}.slicePress(i, pad);",
+            f'if ({prefix}.wax(d.group, "cue")) {{',
+            f'    {prefix}.waxHold(i, pad, "wax_cue_");',
+            f'}} else if ({prefix}.wax(d.group, "slice")) {{',
+            f'    {prefix}.waxHold(i, pad, "wax_slice_");',
             f'}} else if ({prefix}.wax(d.group, "count")) {{',
             "    // This beat is number so and so.",
             '    engine.setValue(d.group, "wax_count_set", pad + 1);',
@@ -483,7 +511,9 @@ def generate(profile, prefix):
         "    }",
         f"    var d = {prefix}.BANKS[i];",
         *thru_guard(profile, prefix, "d.group", [
-            f"if (pad < {prefix}.WAX_FIXES.length) {{",
+            f'if ({prefix}.wax(d.group, "cue")) {{',
+            f'    {prefix}.waxHold(i, pad, "wax_cue_shift_");',
+            f"}} else if (pad < {prefix}.WAX_FIXES.length) {{",
             f'    {prefix}.waxPress(d.group, "count", {prefix}.WAX_FIXES[pad]);',
             '} else if (engine.getValue(d.group, "wax_live_ready") > 0) {',
             "    // An experiment: the record without its vocals, and all of it again.",
@@ -653,28 +683,42 @@ _SLICES_JS = """
 // moment. So each of them leads here, and what the button has been holding down ends, whatever that
 // was. Nothing goes on with no finger on it.
 @P@.letGo = function (i, pad) {
-    @P@.sliceRelease(i, pad);
+    @P@.waxLetGo(i, pad);
 @TAKE@    @P@.padRelease(i, pad);
     @P@.samplerRelease(i, pad);
     @P@.hotcueRelease(i, pad);
     @P@.rollPress(i, pad, 0);
 };
 
-// --- the beats of a loop, out of turn ----------------------------
+// --- the loops of a record, and their beats ----------------------
 //
-// While a loop of a record plays, the four hot cue buttons are its beats. What a press does with
-// them is chosen on the options page, and Mixxx does it.
-@P@.sliceHeld = [];     // per deck: those that are held down
+// On thru the four hot cue buttons keep the loops of the record and bring them in again, and while
+// one plays they are its beats, too. What a press means depends on how long it is, and on what
+// there is: so the deck is only told of the button, and Mixxx does the rest. Which of it there is
+// is chosen on the options page.
+@P@.waxHeld = [];       // per deck: what the deck has been told of those that are held down
+@P@.waxLetGoAt = [];    // ... and when they were let go of
 
-@P@.slicePress = function (i, pad) {
-    @P@.sliceHeld[i][pad] = true;
-    engine.setValue(@P@.BANKS[i].group, "wax_slice_" + (pad + 1), 1);
+// A button that sticks is pressed twice with one finger: again 4 to 44 ms after it was let go of, as
+// measured on an evening of playing, when nobody's finger was faster than 63 ms.
+@P@.stickyMs = 50;
+
+@P@.waxHold = function (i, pad, what) {
+    var sticks = Date.now() - @P@.waxLetGoAt[i][pad] < @P@.stickyMs;
+    @P@.waxLetGo(i, pad);
+    if (sticks) {
+        return;
+    }
+    @P@.waxHeld[i][pad] = what + (pad + 1);
+    engine.setValue(@P@.BANKS[i].group, @P@.waxHeld[i][pad], 1);
 };
 
-@P@.sliceRelease = function (i, pad) {
-    if (@P@.sliceHeld[i][pad]) {
-        @P@.sliceHeld[i][pad] = false;
-        engine.setValue(@P@.BANKS[i].group, "wax_slice_" + (pad + 1), 0);
+@P@.waxLetGo = function (i, pad) {
+    var held = @P@.waxHeld[i][pad];
+    if (held) {
+        @P@.waxHeld[i][pad] = "";
+        @P@.waxLetGoAt[i][pad] = Date.now();
+        engine.setValue(@P@.BANKS[i].group, held, 0);
     }
 };
 """
@@ -1040,9 +1084,6 @@ _TAKE_JS = """\
     @P@.stay(i, leaves && !@P@.isSampler[i]);
 };
 
-// A button that sticks is pressed twice with one finger: again 4 to 44 ms after it was let go of, as
-// measured on an evening of playing, when nobody's finger was faster than 63 ms.
-@P@.stickyMs = 50;
 @P@.letGoAt = [];       // per deck: when each button was
 @P@.sticks = [];        // ... and those that are down for that reason, which is nobody's press
 
